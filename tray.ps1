@@ -14,7 +14,7 @@ $script:logFile = Join-Path $script:scriptDir "bot.log"
 $script:stopFlag = Join-Path $script:scriptDir "stop.flag"
 $script:pidFile = Join-Path $script:scriptDir "tray.pid"
 $script:botScript = Join-Path $script:scriptDir "bot.mjs"
-$script:version = "1.1.2"
+$script:version = "1.2.0"
 try {
   $script:version = (Get-Content (Join-Path $script:scriptDir "version.json") -Raw -Encoding UTF8 | ConvertFrom-Json).version
 } catch { }
@@ -96,9 +96,12 @@ $statusItem.Enabled = $false
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $logItem = $menu.Items.Add("Открыть лог")
 $statsItem = $menu.Items.Add("Статистика профилей")
+$lastRotationItem = $menu.Items.Add("Последняя ротация")
 $folderItem = $menu.Items.Add("Открыть папку")
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$diagnoseItem = $menu.Items.Add("Проверить соединение")
 $updateItem = $menu.Items.Add("Проверить обновления")
+$rollbackItem = $menu.Items.Add("Откатить обновление")
 $stopItem = $menu.Items.Add("Остановить бота")
 
 $logItem.add_Click({
@@ -116,8 +119,127 @@ $statsItem.add_Click({
     [System.Windows.Forms.MessageBox]::Show("Статистика пока не накоплена.", "WARP AutoContinue") | Out-Null
   }
 })
+$lastRotationItem.add_Click({
+  try {
+    $stateFile = Join-Path $script:scriptDir "state.json"
+    if (-not (Test-Path $stateFile)) { throw "state.json ещё не создан." }
+    $state = Get-Content $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $r = $state.lastRotation
+    if (-not $r) { throw "Успешных ротаций пока не было." }
+    $lines = @(
+      "Время: $([DateTimeOffset]::FromUnixTimeMilliseconds([long]$r.at).LocalDateTime.ToString('dd.MM.yyyy HH:mm:ss'))",
+      "Туннель: $($r.name) (id $($r.id)), режим $($r.mode), попытка $($r.attempt)",
+      "IP до: $($r.beforeIp)",
+      "IP после: $($r.ip)",
+      "DNS: $($r.dns) · endpoint $($r.endpoint) · I1 v$($r.variant) · AWG $($r.awg)"
+    )
+    if ($null -ne $r.latencyMs) { $lines += "Проверка связи: $($r.latencyMs) мс" }
+    [System.Windows.Forms.MessageBox]::Show(
+      ($lines -join "`n"),
+      "WARP AutoContinue — последняя ротация",
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Information
+    ) | Out-Null
+  } catch {
+    [System.Windows.Forms.MessageBox]::Show(
+      $_.Exception.Message,
+      "WARP AutoContinue",
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Information
+    ) | Out-Null
+  }
+})
 $folderItem.add_Click({
   Start-Process -FilePath "explorer.exe" -ArgumentList $script:scriptDir
+})
+$diagnoseItem.add_Click({
+  $previousCursor = [System.Windows.Forms.Cursor]::Current
+  try {
+    [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+    $output = & $script:nodeExe $script:botScript --diagnose --json 2>&1 | Out-String
+    $start = $output.IndexOf("{")
+    $end = $output.LastIndexOf("}")
+    if ($start -lt 0 -or $end -le $start) { throw "Диагностика не вернула JSON:`n$output" }
+    $result = $output.Substring($start, $end - $start + 1) | ConvertFrom-Json
+    $lines = @("WARP AutoContinue v$($result.version)", "")
+    foreach ($check in @($result.checks)) {
+      $mark = if ($check.ok) { "[OK]" } else { "[!]" }
+      $lines += "$mark $($check.name): $($check.detail)"
+    }
+    $quarantine = @($result.quarantine)
+    if ($quarantine.Count -gt 0) {
+      $lines += ""
+      $lines += "В карантине: $(($quarantine | ForEach-Object { $_.key }) -join ', ')"
+    }
+    $lines += ""
+    $lines += "Пул готовых конфигов: $($result.pool)"
+    $icon = if ($result.ok) {
+      [System.Windows.Forms.MessageBoxIcon]::Information
+    } else {
+      [System.Windows.Forms.MessageBoxIcon]::Warning
+    }
+    [System.Windows.Forms.MessageBox]::Show(
+      ($lines -join "`n"),
+      "WARP AutoContinue — проверка соединения",
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      $icon
+    ) | Out-Null
+  } catch {
+    [System.Windows.Forms.MessageBox]::Show(
+      "Ошибка диагностики:`n$($_.Exception.Message)",
+      "WARP AutoContinue",
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+  } finally {
+    [System.Windows.Forms.Cursor]::Current = $previousCursor
+  }
+})
+$rollbackItem.add_Click({
+  try {
+    $updates = Join-Path $script:scriptDir "updates"
+    $snapshot = Get-ChildItem -Path $updates -Directory -Filter "rollback-*" -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending |
+      Select-Object -First 1
+    if (-not $snapshot) {
+      [System.Windows.Forms.MessageBox]::Show(
+        "Нет резервной копии предыдущей версии. Откат доступен после первого OTA-обновления.",
+        "WARP AutoContinue",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information
+      ) | Out-Null
+      return
+    }
+    $from = "предыдущая версия"
+    try {
+      $meta = Get-Content (Join-Path $snapshot.FullName "meta.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($meta.from) { $from = [string]$meta.from }
+    } catch { }
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+      "Откатить WARP AutoContinue на версию $from?`n`nБот будет перезапущен.",
+      "WARP AutoContinue",
+      [System.Windows.Forms.MessageBoxButtons]::YesNo,
+      [System.Windows.Forms.MessageBoxIcon]::Question
+    )
+    if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+      $script = Join-Path $script:scriptDir "rollback.ps1"
+      $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -InstallDir `"$($script:scriptDir)`""
+      Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -WorkingDirectory $script:scriptDir -WindowStyle Hidden
+      [System.Windows.Forms.MessageBox]::Show(
+        "Откат запущен. Бот перезапустится автоматически.",
+        "WARP AutoContinue",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information
+      ) | Out-Null
+    }
+  } catch {
+    [System.Windows.Forms.MessageBox]::Show(
+      "Ошибка отката:`n$($_.Exception.Message)",
+      "WARP AutoContinue",
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+  }
 })
 $updateItem.add_Click({
   try {
@@ -193,9 +315,20 @@ function Exit-Tray {
 
 $script:timer = New-Object System.Windows.Forms.Timer
 $script:timer.Interval = 2000
+$script:lastNotifyState = ""
+$script:restartAt = [DateTime]::MinValue
 $script:timer.add_Tick({
   if (-not (Test-Path $script:lockFile)) {
-    Exit-Tray
+    if (Test-Path $script:stopFlag) { Exit-Tray; return }
+    if ((Get-Date) -gt $script:restartAt) {
+      $script:restartAt = (Get-Date).AddSeconds(30)
+      $watchdog = Join-Path $script:scriptDir "watchdog.ps1"
+      if (Test-Path $watchdog) {
+        $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$watchdog`" -InstallDir `"$($script:scriptDir)`""
+        Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -WorkingDirectory $script:scriptDir -WindowStyle Hidden
+      }
+    }
+    $script:notify.Text = "WARP AutoContinue: перезапуск бота..."
     return
   }
 
@@ -209,9 +342,19 @@ $script:timer.add_Tick({
     $alive = $null -ne (Get-Process -Id ([int]$pidText) -ErrorAction SilentlyContinue)
   }
   if (-not $alive) {
-    Exit-Tray
+    if (Test-Path $script:stopFlag) { Exit-Tray; return }
+    if ((Get-Date) -gt $script:restartAt) {
+      $script:restartAt = (Get-Date).AddSeconds(30)
+      $watchdog = Join-Path $script:scriptDir "watchdog.ps1"
+      if (Test-Path $watchdog) {
+        $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$watchdog`" -InstallDir `"$($script:scriptDir)`""
+        Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -WorkingDirectory $script:scriptDir -WindowStyle Hidden
+      }
+    }
+    $script:notify.Text = "WARP AutoContinue: перезапуск бота..."
     return
   }
+  $script:restartAt = [DateTime]::MinValue
 
   $state = "watching"
   $attempt = 0
@@ -259,6 +402,7 @@ $script:timer.add_Tick({
     "limit-again" { "WARP AutoContinue: снова лимит$profile (попытка $attempt)" }
     "error"       { "WARP AutoContinue: ошибка$profile, повторяю" }
     "watch-error" { "WARP AutoContinue: ошибка наблюдения" }
+    "cooldown"    { "WARP AutoContinue: пауза после неудачных попыток" }
     "stopped"     { "WARP AutoContinue: остановлен" }
     default       { "WARP AutoContinue: $state" }
   }
@@ -267,6 +411,18 @@ $script:timer.add_Tick({
     $text = $text.Substring(0, 63)
   }
   $script:notify.Text = $text
+
+  if ($state -ne $script:lastNotifyState) {
+    $balloon = ""
+    switch ($state) {
+      "cooldown"    { $balloon = "Лимит не снят после нескольких попыток. Бот вернётся к сессии позже." }
+      "watch-error" { $balloon = "Ошибка наблюдения за OpenCode. Подробности в логе." }
+    }
+    if ($balloon) {
+      $script:notify.ShowBalloonTip(5000, "WARP AutoContinue", $balloon, [System.Windows.Forms.ToolTipIcon]::Warning)
+    }
+    $script:lastNotifyState = $state
+  }
 })
 $script:timer.Start()
 

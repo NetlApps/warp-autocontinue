@@ -9,8 +9,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const HISTORY_VERSION = 1;
+export const HISTORY_VERSION = 2;
 export const HISTORY_LIMIT = 200;
+export const HISTORY_WINDOW = 30;
 
 function cleanString(value, max = 120) {
   if (value == null) return null;
@@ -47,18 +48,41 @@ export function normalizeEntry(raw) {
   };
 }
 
+/**
+ * Drops older entries with the same tunnel name, keeping the newest one in its
+ * original chronological position. Entries without a name are all kept.
+ */
+export function dedupeHistory(items) {
+  const seen = new Set();
+  const out = [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = normalizeEntry(items[i]);
+    if (!item) continue;
+    if (item.name) {
+      if (seen.has(item.name)) continue;
+      seen.add(item.name);
+    }
+    out.push(item);
+  }
+  return out.reverse();
+}
+
+function normalizeHistory(items) {
+  return dedupeHistory(items).slice(-HISTORY_LIMIT);
+}
+
 export function loadHistory(file) {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     const items = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
-    return items.map(normalizeEntry).filter(Boolean).slice(-HISTORY_LIMIT);
+    return normalizeHistory(items);
   } catch {
     return [];
   }
 }
 
 export function saveHistory(file, items) {
-  const normalized = items.map(normalizeEntry).filter(Boolean).slice(-HISTORY_LIMIT);
+  const normalized = normalizeHistory(items);
   const payload = {
     version: HISTORY_VERSION,
     updatedAt: new Date().toISOString(),
@@ -70,13 +94,32 @@ export function saveHistory(file, items) {
   fs.renameSync(tmp, file);
 }
 
+export function mergeHistory(history, fresh) {
+  const names = new Set(fresh.map((item) => item.name).filter(Boolean));
+  const kept = history.filter((item) => !item.name || !names.has(item.name));
+  return normalizeHistory([...kept, ...fresh]);
+}
+
 export function appendHistory(file, entries) {
-  const fresh = (entries || []).map(normalizeEntry).filter(Boolean);
+  const fresh = dedupeHistory(entries || []);
   if (!fresh.length) return loadHistory(file);
   const history = loadHistory(file);
-  history.push(...fresh);
-  saveHistory(file, history);
-  return history.slice(-HISTORY_LIMIT);
+  const merged = mergeHistory(history, fresh);
+  saveHistory(file, merged);
+  return merged;
+}
+
+export function clearHistory(file) {
+  saveHistory(file, []);
+  return [];
+}
+
+export function removeHistoryNames(file, names) {
+  const remove = new Set((names || []).map((name) => String(name)).filter(Boolean));
+  if (!remove.size) return loadHistory(file);
+  const items = loadHistory(file).filter((item) => !item.name || !remove.has(item.name));
+  saveHistory(file, items);
+  return items;
 }
 
 function usedWeight(history, key, value, window) {
@@ -140,6 +183,129 @@ export function chooseDiverse({ values, key, history = [], batch = [], previous 
   return best[Math.floor(Math.random() * best.length)] ?? candidates[0];
 }
 
+export function comboKey(item) {
+  return `${item?.dns ?? ''}|${item?.awg ?? ''}|${item?.variant ?? ''}`;
+}
+
+function comboUsageWeight(history, combo, window) {
+  const start = Math.max(0, history.length - window);
+  let weight = 0;
+  for (let i = start; i < history.length; i++) {
+    const item = history[i];
+    if (item.dns === combo.dns && item.awg === combo.awg && item.variant === combo.variant) {
+      weight += 1 + (i - start) * 0.15;
+    }
+  }
+  return weight;
+}
+
+function comboBatchCount(batch, combo) {
+  let count = 0;
+  for (const item of batch) {
+    if (item.dns === combo.dns && item.awg === combo.awg && item.variant === combo.variant) count++;
+  }
+  return count;
+}
+
+function comboDistance(previous, combo) {
+  if (!previous) return 3;
+  let distance = 0;
+  if (String(previous.dns) !== String(combo.dns)) distance++;
+  if (String(previous.awg) !== String(combo.awg)) distance++;
+  if (String(previous.variant) !== String(combo.variant)) distance++;
+  return distance;
+}
+
+/**
+ * Picks the least used DNS + AmneziaWG + I1 combination. Avoids repeating the
+ * previous combo entirely when an alternative exists, never repeats a combo
+ * inside the current batch while alternatives remain, and among equally fresh
+ * combos prefers the one that differs in more fields.
+ */
+export function chooseCombo({
+  dnsValues = [],
+  awgValues = [],
+  variantValues = [],
+  history = [],
+  batch = [],
+  previous = null,
+  window = HISTORY_WINDOW,
+}) {
+  const combos = [];
+  for (const dns of dnsValues) {
+    for (const awg of awgValues) {
+      for (const variant of variantValues) {
+        combos.push({ dns: String(dns), awg: String(awg), variant: Number(variant) });
+      }
+    }
+  }
+  if (!combos.length) return null;
+  if (combos.length === 1) return combos[0];
+
+  const previousKey = previous ? comboKey(previous) : null;
+  const fresh = previousKey ? combos.filter((combo) => comboKey(combo) !== previousKey) : combos;
+  const candidates = fresh.length ? fresh : combos;
+
+  const scored = candidates.map((combo) => ({
+    combo,
+    batch: comboBatchCount(batch, combo),
+    weight: comboUsageWeight(history, combo, window),
+    distance: comboDistance(previous, combo),
+  }));
+
+  const minBatch = Math.min(...scored.map((item) => item.batch));
+  let pool = scored.filter((item) => item.batch === minBatch);
+
+  const minWeight = Math.min(...pool.map((item) => item.weight));
+  pool = pool.filter((item) => Math.abs(item.weight - minWeight) <= 1e-9);
+
+  const maxDistance = Math.max(...pool.map((item) => item.distance));
+  pool = pool.filter((item) => item.distance === maxDistance);
+
+  return pool[Math.floor(Math.random() * pool.length)].combo;
+}
+
+/**
+ * Rough similarity of public metadata. Private keys and config text are never
+ * involved. Used only for display and for a best-effort re-roll.
+ */
+export function similarityScore(previous, current) {
+  if (!previous || !current) return { score: 0, matches: [] };
+
+  let score = 0;
+  const matches = [];
+  const add = (weight, label, equal) => {
+    if (!equal) return;
+    score += weight;
+    matches.push(label);
+  };
+
+  add(0.25, 'DNS', String(previous.dns) === String(current.dns));
+  add(0.2, 'AmneziaWG', String(previous.awg) === String(current.awg));
+  add(0.2, 'I1', String(previous.variant) === String(current.variant));
+
+  const prevEndpoint = previous.endpointPrefix || previous.endpoint;
+  const curEndpoint = current.endpointPrefix || current.endpoint;
+  add(0.15, 'Endpoint', Boolean(prevEndpoint && curEndpoint && String(prevEndpoint) === String(curEndpoint)));
+
+  const prevKa = previous.kaState ?? (previous.keepalive == null ? 'off' : 'on');
+  const curKa = current.kaState ?? (current.keepalive == null ? 'off' : 'on');
+  add(
+    0.1,
+    'Keepalive',
+    prevKa === curKa && (prevKa === 'off' || Number(previous.keepalive) === Number(current.keepalive)),
+  );
+
+  if (previous.awg === '3.1' && current.awg === '3.1') {
+    add(0.05, 'Флаги 3.1', previous.flags != null && previous.flags === current.flags);
+  }
+  if (Number(previous.variant) === 2 && Number(current.variant) === 2) {
+    add(0.05, 'SNI', Boolean(previous.sni && previous.sni === current.sni));
+  }
+
+  return { score: Math.round(score * 100) / 100, matches };
+}
+
 function endpointLabel(value) {
   const text = cleanString(value, 80);
   if (!text) return null;
@@ -176,6 +342,15 @@ export function describeDifferences(previous, current) {
     previous.keepalive !== current.keepalive
   ) {
     out.push(`Keepalive: ${previous.keepalive} → ${current.keepalive}`);
+  }
+  add('IPv6', previous.ipv6, current.ipv6, (value) => (value ? 'вкл' : 'выкл'));
+  add('MTU', previous.mtu, current.mtu);
+  if (previous.awg3 && current.awg3) {
+    const keys = new Set([...Object.keys(previous.awg3), ...Object.keys(current.awg3)]);
+    const changed = [...keys].some(
+      (key) => String(previous.awg3[key] ?? '') !== String(current.awg3[key] ?? ''),
+    );
+    if (changed) out.push('Диапазоны AWG 3.x: изменены');
   }
 
   return out;

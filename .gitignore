@@ -6,12 +6,14 @@ state.json
 status.json
 learning.json
 last-warp.json
+pool.json
 bot.log
 bot.lock
 stop.flag
 tray.pid
 start-error.log
 update.log
+watchdog.log
 
 # Runtime downloads and build output
 updates/

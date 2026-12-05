@@ -328,7 +328,7 @@ namespace WarpBotToggle
             try
             {
                 string file = Path.Combine(botDir, "version.json");
-                if (!File.Exists(file)) return "1.1.2";
+                if (!File.Exists(file)) return "1.2.0";
                 var serializer = new JavaScriptSerializer();
                 var data = serializer.Deserialize<Dictionary<string, object>>(
                     File.ReadAllText(file).TrimStart('\uFEFF'));
@@ -342,7 +342,7 @@ namespace WarpBotToggle
             {
                 // ignore broken version.json
             }
-            return "1.1.2";
+            return "1.2.0";
         }
 
         private static string FindNode(string botDir)

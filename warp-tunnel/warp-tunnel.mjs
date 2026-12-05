@@ -20,7 +20,14 @@ import { execFileSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { I1_V1, I1_V3, I2_V3, WIRESOCK_DOMAINS } from './awg-constants.mjs';
-import { appendHistory, chooseDiverse, describeDifferences, loadHistory } from './warp-diversity.mjs';
+import {
+  appendHistory,
+  chooseCombo,
+  chooseDiverse,
+  describeDifferences,
+  loadHistory,
+  similarityScore,
+} from './warp-diversity.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_DIR = path.join(__dirname, 'configs');
@@ -158,6 +165,8 @@ function printHelp() {
                        PersistentKeepalive (по умолчанию random)
   --mtu 1280           MTU туннеля (по умолчанию 1280)
   --name ИМЯ           имя туннеля (по умолчанию <префикс>WARPv<N>_<два цифры>)
+  --undo-last          служебное: отменить последнее добавление (warpset)
+  --undo-file FILE     данные последнего добавления для --undo-last
   -h, --help           эта справка
 
 Настройки:
@@ -166,10 +175,12 @@ function printHelp() {
   (например, --dns malw) временно перекрывают сохранённые значения.
 
 Разнообразие:
-  Новый конфиг и каждый конфиг в пачке по возможности не повторяют DNS,
-  уровень AmneziaWG, вариант I1, endpoint, флаги AWG 3.1 и keepalive
-  предыдущего. История хранится в warp-history.json и дополняется по уже
-  существующим файлам из папки configs. --different включает этот режим явно.
+  Новый конфиг по возможности не повторяет комбинацию DNS + AmneziaWG + I1
+  предыдущего, а также endpoint, флаги AWG 3.1 и keepalive. В пачке
+  комбинации не повторяются, пока есть доступные варианты. История хранится
+  в warp-history.json, дедуплицируется по имени и не содержит ключей.
+  Файлы из configs используются только если история пуста. --different
+  включает этот режим явно; --dry-run не изменяет историю.
 
 Что происходит:
   1. Свежий WARP-конфиг загружается через API генератора.
@@ -179,6 +190,7 @@ function printHelp() {
   4. База WG Tunnel дополняется новым туннелем. С --keep-app окно
      приложения не закрывается; без него приложение перезапускается.
   5. Перед изменением базы создаётся резервная копия в %APPDATA%\\WGTunnel\\backups.
+     Отмена в warpset восстанавливает эту копию и удаляет добавленные .conf.
 `);
 }
 
@@ -199,6 +211,8 @@ function parseArgs(argv) {
     mtu: 1280,
     settings: null,
     result: null,
+    undoLast: false,
+    undoFile: null,
     count: 1,
     countExplicit: false,
     provided: new Set(),
@@ -309,6 +323,12 @@ function parseArgs(argv) {
         break;
       case '--result':
         opts.result = next();
+        break;
+      case '--undo-last':
+        opts.undoLast = true;
+        break;
+      case '--undo-file':
+        opts.undoFile = next();
         break;
       case '-h':
       case '--help':
@@ -1072,10 +1092,13 @@ function readConfigsMeta() {
 }
 
 function loadHistoryWithConfigs() {
-  const history = loadHistory(HISTORY_FILE);
+  // An existing file (even with zero items) is authoritative. This keeps the
+  // "clear history" action from being undone by old .conf files. Deleting the
+  // file on purpose still triggers a rebuild from configs.
+  if (fs.existsSync(HISTORY_FILE)) return loadHistory(HISTORY_FILE);
+
   try {
-    const known = new Set(history.map((item) => item.name));
-    const found = readConfigsMeta().filter((item) => !known.has(item.name));
+    const found = readConfigsMeta();
     if (found.length) {
       appendHistory(HISTORY_FILE, found);
       return loadHistory(HISTORY_FILE);
@@ -1083,7 +1106,7 @@ function loadHistoryWithConfigs() {
   } catch (error) {
     console.warn(`Не удалось дополнить историю из configs: ${error.message}`);
   }
-  return history;
+  return [];
 }
 
 function findAppExe() {
@@ -1243,6 +1266,84 @@ function restoreDb(backupDir) {
   }
 }
 
+async function undoLastImport({ file, keepApp, noOpen }) {
+  if (!file || !fs.existsSync(file)) {
+    throw new Error('Нет данных о последнем добавлении. Отменять нечего.');
+  }
+
+  let info;
+  try {
+    info = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (error) {
+    throw new Error(`Не удалось прочитать данные последнего добавления: ${error.message}`);
+  }
+
+  const backupRoot = path.resolve(APP_DATA, 'backups');
+  const backupDir = path.resolve(String(info.backupDir || ''));
+  if (!backupDir.startsWith(backupRoot + path.sep) || !fs.existsSync(backupDir)) {
+    throw new Error(`Резервная копия не найдена или путь некорректен: ${backupDir}`);
+  }
+  if (!fs.existsSync(path.join(backupDir, 'wg_tunnel.db'))) {
+    throw new Error(`В резервной копии нет wg_tunnel.db: ${backupDir}`);
+  }
+
+  const names = Array.isArray(info.names) ? info.names.map((name) => path.basename(String(name))) : [];
+  const exe = findAppExe();
+  if (!fs.existsSync(DB_PATH)) {
+    throw new Error(`База WG Tunnel не найдена: ${DB_PATH}`);
+  }
+  if (keepApp && isAppRunning()) {
+    throw new Error('Отмена изменяет базу, поэтому WG Tunnel нужно закрыть. Запустите отмену без --keep-app.');
+  }
+
+  const wasRunning = keepApp ? false : await stopApp();
+  let restored = false;
+  try {
+    restoreDb(backupDir);
+    restored = true;
+
+    const db = new DatabaseSync(DB_PATH, { readOnly: true });
+    try {
+      const integrity = db.prepare('PRAGMA integrity_check').get();
+      const value = integrity ? Object.values(integrity)[0] : 'unknown';
+      if (value !== 'ok') throw new Error(`SQLite integrity_check вернул: ${value}`);
+      const count = db.prepare('SELECT COUNT(*) AS n FROM tunnel_config').get().n;
+      console.log(`База восстановлена из ${backupDir}. Туннелей: ${count}.`);
+    } finally {
+      db.close();
+    }
+
+    for (const name of names) {
+      const confPath = path.join(CONFIG_DIR, `${name}.conf`);
+      if (fs.existsSync(confPath)) {
+        fs.rmSync(confPath, { force: true });
+        console.log(`Удалён конфиг: ${confPath}`);
+      }
+    }
+  } finally {
+    if (!keepApp && (wasRunning || !noOpen)) {
+      try {
+        startApp(exe);
+      } catch {
+        // The DB is already restored; failing to reopen the app is not fatal.
+      }
+    }
+  }
+
+  const lastFile = path.resolve(
+    process.env.WARPSET_LAST_FILE || path.join(__dirname, 'warpset-last.json'),
+  );
+  if (path.resolve(file) === lastFile) {
+    try {
+      fs.rmSync(lastFile, { force: true });
+    } catch {
+      // A stale last-file is harmless: the next successful add replaces it.
+    }
+  }
+
+  return { backupDir, names, restored };
+}
+
 function insertTunnel({ name, text, key }) {
   const db = new DatabaseSync(DB_PATH);
   try {
@@ -1331,6 +1432,11 @@ function toPublicResult(summary, extra = {}) {
     useIpv6: summary.useIpv6,
     keepalive: summary.keepalive,
     mtu: summary.mtu,
+    sni: summary.sni ?? null,
+    flags: summary.flags ?? null,
+    awg3: summary.awg3 ?? null,
+    similarity: summary.similarity ?? null,
+    similarityMatches: summary.similarityMatches ?? [],
     differences: summary.differences || [],
     ...extra,
   };
@@ -1345,24 +1451,57 @@ function writeResult(payload) {
   }
 }
 
+function writeLastImport(payload) {
+  const file = process.env.WARPSET_LAST_FILE || path.join(__dirname, 'warpset-last.json');
+  try {
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    console.warn(`Не удалось сохранить данные для отмены: ${error.message}`);
+  }
+}
+
+async function makeQuicI1Diverse({ history, batch, previous }) {
+  const tried = new Set();
+  let lastError = null;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remaining = WIRESOCK_DOMAINS.filter((domain) => !tried.has(domain));
+    if (!remaining.length) break;
+    const sni = chooseDiverse({
+      values: remaining,
+      key: 'sni',
+      history,
+      batch,
+      previous,
+    });
+    tried.add(sni);
+    try {
+      return { i1: await makeQuicI1(sni), sni };
+    } catch (error) {
+      lastError = error;
+      console.warn(`QUIC-маска с SNI ${sni} не удалась: ${error.message}`);
+    }
+  }
+
+  throw lastError || new Error('не осталось доступных SNI');
+}
+
 async function prepareConfig({ cfg, existing, index, total, history = [], batch = [] }) {
   const previous = batch.length ? batch[batch.length - 1] : history[history.length - 1] || null;
 
-  const dnsName = chooseDiverse({
-    values: cfg.dns.allowed,
-    key: 'dns',
+  const combo = chooseCombo({
+    dnsValues: cfg.dns.allowed,
+    awgValues: cfg.awg.allowed,
+    variantValues: cfg.variant.allowed,
     history,
     batch,
     previous,
   });
+  const dnsName = combo?.dns ?? pick(cfg.dns.allowed);
+  const awgLevel = combo?.awg ?? pick(cfg.awg.allowed);
   const dnsProfile = DNS_PROFILES[dnsName];
-  const awgLevel = chooseDiverse({
-    values: cfg.awg.allowed,
-    key: 'awg',
-    history,
-    batch,
-    previous,
-  });
 
   console.log('');
   console.log(
@@ -1373,33 +1512,40 @@ async function prepareConfig({ cfg, existing, index, total, history = [], batch 
   const data = await fetchWarpConfig();
   console.log('OK');
 
-  let variant = chooseDiverse({
-    values: cfg.variant.allowed,
-    key: 'variant',
-    history,
-    batch,
-    previous,
-  });
+  let variant = combo?.variant ?? Number(pick(cfg.variant.allowed));
   let sni = null;
   let i1;
   let i2 = null;
 
   if (variant === 2) {
-    sni = chooseDiverse({
-      values: WIRESOCK_DOMAINS,
-      key: 'sni',
-      history,
-      batch,
-      previous,
-    });
-    console.log(`Генерирую QUIC-маску (SNI: ${sni})...`);
+    console.log('Генерирую QUIC-маску...');
     try {
-      i1 = await makeQuicI1(sni);
+      const quic = await makeQuicI1Diverse({ history, batch, previous });
+      i1 = quic.i1;
+      sni = quic.sni;
+      console.log(`QUIC-маска готова (SNI: ${sni}).`);
     } catch (error) {
-      console.warn(`QUIC-маска не сгенерировалась (${error.message}); использую вариант 1.`);
-      variant = 1;
+      // Fall back to another mask instead of always repeating I1 v1.
+      const fallbackValues = cfg.variant.allowed
+        .map(Number)
+        .filter((value) => value !== 2);
+      variant = fallbackValues.length
+        ? Number(
+            chooseDiverse({
+              values: fallbackValues,
+              key: 'variant',
+              history,
+              batch,
+              previous,
+            }),
+          )
+        : 1;
       sni = null;
-      i1 = I1_V1;
+      i1 = variant === 3 ? I1_V3 : I1_V1;
+      i2 = variant === 3 ? I2_V3 : null;
+      console.warn(
+        `QUIC-маска не сгенерировалась (${error.message}); использую вариант ${variant}.`,
+      );
     }
   } else if (variant === 3) {
     i1 = I1_V3;
@@ -1415,76 +1561,105 @@ async function prepareConfig({ cfg, existing, index, total, history = [], batch 
     existing,
   });
 
-  const endpoint =
-    cfg.endpoint.mode === 'fixed'
-      ? cfg.endpoint.value
-      : cfg.endpoint.mode === 'prefix'
-        ? endpointFromPrefix(cfg.endpoint.value, previous)
-        : randomEndpointDiverse({ history, batch, previous });
   const useIpv6 = cfg.ipv6 && Boolean(data.client_ipv6);
-  const keepalive = resolveKeepaliveDiverse(cfg.keepalive, { history, batch, previous });
-  const flagInfo = resolveFlagsDiverse(cfg, awgLevel, { history, batch, previous });
-  const randomTrailers = flagInfo.randomTrailers;
-  const disableCookies = flagInfo.disableCookies;
 
-  const built = buildConfigText({
-    data,
-    name,
-    variant,
-    awgLevel,
-    dnsProfile,
-    endpoint,
-    keepalive,
-    i1,
-    i2,
-    useIpv6,
-    randomTrailers,
-    disableCookies,
-    awg3: cfg.awg3,
-    previousAwg3: previous?.awg3 || null,
-    mtu: cfg.mtu,
-  });
-  const text = built.text;
+  // Re-roll cheap public parameters a few times and keep the least similar
+  // variant. No extra WARP account is requested for this.
+  let best = null;
+  const attempts = previous ? 3 : 1;
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const endpoint =
+      cfg.endpoint.mode === 'fixed'
+        ? cfg.endpoint.value
+        : cfg.endpoint.mode === 'prefix'
+          ? endpointFromPrefix(cfg.endpoint.value, previous)
+          : randomEndpointDiverse({ history, batch, previous });
+    const keepalive = resolveKeepaliveDiverse(cfg.keepalive, { history, batch, previous });
+    const flagInfo = resolveFlagsDiverse(cfg, awgLevel, { history, batch, previous });
+    const randomTrailers = flagInfo.randomTrailers;
+    const disableCookies = flagInfo.disableCookies;
+
+    const built = buildConfigText({
+      data,
+      name,
+      variant,
+      awgLevel,
+      dnsProfile,
+      endpoint,
+      keepalive,
+      i1,
+      i2,
+      useIpv6,
+      randomTrailers,
+      disableCookies,
+      awg3: cfg.awg3,
+      previousAwg3: previous?.awg3 || null,
+      mtu: cfg.mtu,
+    });
+
+    const candidate = {
+      name,
+      variant,
+      awg: awgLevel,
+      awgLevel,
+      endpoint,
+      endpointPrefix: endpointFamily(endpoint),
+      dns: dnsName,
+      dnsName,
+      dnsProfile,
+      useIpv6,
+      ipv6: useIpv6,
+      keepalive,
+      kaState: keepalive == null ? 'off' : 'on',
+      flags: flagInfo.flags,
+      randomTrailers,
+      disableCookies,
+      sni,
+      awg3: built.awg3Values,
+      mtu: cfg.mtu,
+      at: new Date().toISOString(),
+    };
+    const similarity = similarityScore(previous, candidate);
+    candidate.similarity = similarity.score;
+    candidate.similarityMatches = similarity.matches;
+    candidate.differences = describeDifferences(previous, candidate);
+
+    const attemptResult = { text: built.text, summary: candidate };
+    if (!best || candidate.similarity < best.summary.similarity) best = attemptResult;
+    if (candidate.similarity <= 0.35) break;
+  }
+
+  const text = best.text;
+  const summary = best.summary;
+  summary.confPath = path.join(CONFIG_DIR, `${name}.conf`);
 
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  const confPath = path.join(CONFIG_DIR, `${name}.conf`);
-  fs.writeFileSync(confPath, text, 'utf8');
+  fs.writeFileSync(summary.confPath, text, 'utf8');
 
-  const summary = {
-    name,
-    variant,
-    awg: awgLevel,
-    awgLevel,
-    endpoint,
-    endpointPrefix: endpointFamily(endpoint),
-    dns: dnsName,
-    dnsName,
-    dnsProfile,
-    useIpv6,
-    ipv6: useIpv6,
-    keepalive,
-    kaState: keepalive == null ? 'off' : 'on',
-    flags: flagInfo.flags,
-    randomTrailers,
-    disableCookies,
-    sni,
-    awg3: built.awg3Values,
-    mtu: cfg.mtu,
-    confPath,
-    at: new Date().toISOString(),
-  };
-  summary.differences = describeDifferences(previous, summary);
   summarize(summary);
   if (summary.differences.length) {
     console.log(`Отличие:    ${summary.differences.join('; ')}`);
   }
+  console.log(`Похожесть:  ${Math.round(summary.similarity * 100)}%`);
 
-  return { text, confPath, summary };
+  return { text, confPath: summary.confPath, summary };
 }
 
 async function main() {
   if (args.help) {
     printHelp();
+    return;
+  }
+
+  if (args.undoLast) {
+    const result = await undoLastImport({
+      file: args.undoFile,
+      keepApp: args.keepApp,
+      noOpen: args.noOpen,
+    });
+    console.log(`Отмена завершена. Удалено конфигов: ${result.names.length}.`);
+    writeResult({ ok: true, undone: true, ...result });
     return;
   }
 
@@ -1534,10 +1709,13 @@ async function main() {
     console.warn(`Внимание: подготовлено ${configs.length} из ${total}.`);
   }
 
-  try {
-    appendHistory(HISTORY_FILE, batch);
-  } catch (error) {
-    console.warn(`История конфигов не сохранена: ${error.message}`);
+  // Dry-run configs are previews only and must not affect future diversity.
+  if (!args.dryRun) {
+    try {
+      appendHistory(HISTORY_FILE, batch);
+    } catch (error) {
+      console.warn(`История конфигов не сохранена: ${error.message}`);
+    }
   }
 
   if (args.dryRun) {
@@ -1644,6 +1822,23 @@ async function main() {
   }
 
   const tunnels = configs.map((c) => toPublicResult(c.summary));
+  const finishedAt = new Date().toISOString();
+  const lastPayload = {
+    name: tunnels[0]?.name ?? null,
+    dnsName: tunnels[0]?.dnsName ?? null,
+    awgLevel: tunnels[0]?.awgLevel ?? null,
+    variant: tunnels[0]?.variant ?? null,
+    endpointPrefix: tunnels[0]?.endpointPrefix ?? null,
+    keepalive: tunnels[0]?.keepalive ?? null,
+    flags: tunnels[0]?.flags ?? null,
+    similarity: tunnels[0]?.similarity ?? null,
+    differences: tunnels[0]?.differences ?? [],
+    count: tunnels.length,
+    at: finishedAt,
+    backupDir,
+    names: configs.map((c) => c.summary.name),
+  };
+  writeLastImport(lastPayload);
   writeResult({
     ok: true,
     dryRun: false,
@@ -1652,6 +1847,9 @@ async function main() {
     requested: total,
     count: tunnels.length,
     partial,
+    backupDir,
+    names: lastPayload.names,
+    at: finishedAt,
     tunnels,
     ...tunnels[0],
   });

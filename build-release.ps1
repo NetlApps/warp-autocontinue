@@ -57,6 +57,8 @@ $rootFiles = @(
     "status.cmd",
     "node.cmd",
     "tray.ps1",
+    "watchdog.ps1",
+    "rollback.ps1",
     "WARP AutoContinue.exe"
 )
 foreach ($file in $rootFiles) {
@@ -106,6 +108,7 @@ $forbidden = @(
     "status.json",
     "learning.json",
     "last-warp.json",
+    "pool.json",
     "bot.log",
     "bot.lock",
     "stop.flag",

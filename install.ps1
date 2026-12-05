@@ -341,8 +341,8 @@ function Copy-BotFiles {
         "/E", "/R:2", "/W:2",
         "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
         "/XF", "config.json", "install.json", "state.json", "status.json",
-        "learning.json", "last-warp.json", "bot.log", "bot.log.1", "bot.lock",
-        "stop.flag", "tray.pid", "update.log", "start-error.log", "node-path.txt",
+        "learning.json", "last-warp.json", "pool.json", "bot.log", "bot.log.1", "bot.lock",
+        "stop.flag", "tray.pid", "update.log", "watchdog.log", "start-error.log", "node-path.txt",
         "WARP AutoContinue.exe",
         "/XD", "updates", "runtime", "configs", "warp-tunnel", ".git", "dist"
     )
@@ -559,6 +559,18 @@ function Write-Autostart {
     Write-Ok "Автозапуск добавлен."
 }
 
+function Write-WatchdogTask {
+    $watchdog = Join-Path $installDir "watchdog.ps1"
+    if (-not (Test-Path $watchdog)) { return }
+    $action = 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $watchdog + '\"'
+    $output = & schtasks.exe /Create /TN "WARP AutoContinue Watchdog" /SC MINUTE /MO 5 /TR $action /F 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Write-Ok "Watchdog task registered."
+    } else {
+        Write-Warn "Watchdog task: $($output -join ' ')"
+    }
+}
+
 function Start-Installed {
     if ($NoLaunch) { return }
     Write-Step "Запускаю бота и окно управления"
@@ -672,6 +684,7 @@ try {
     Write-Registry
     Write-Shortcuts
     Write-Autostart
+    Write-WatchdogTask
 
     Write-Step "Проверяю окружение"
     & $node (Join-Path $installDir "bot.mjs") --check

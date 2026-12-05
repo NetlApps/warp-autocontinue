@@ -130,6 +130,84 @@ function Update-Manifest {
     }
 }
 
+function New-RollbackSnapshot([string]$FromVersion, [string]$WarpTunnelDir) {
+    $safe = if ($FromVersion) { $FromVersion -replace '[^0-9A-Za-z._-]', '_' } else { 'previous' }
+    $dir = Join-Path $updatesDir "rollback-$safe"
+    if (Test-Path $dir) {
+        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+    $files = @(
+        "bot.mjs", "version.json", "CHANGELOG.md", "README.md",
+        "tray.ps1", "start-hidden.vbs", "stop-hidden.vbs",
+        "check.cmd", "status.cmd", "start-bot.cmd", "node.cmd",
+        "watchdog.ps1", "rollback.ps1", "WARP AutoContinue.exe"
+    )
+    foreach ($file in $files) {
+        $source = Join-Path $installDir $file
+        if (Test-Path $source) {
+            Copy-Item $source (Join-Path $dir $file) -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    foreach ($sub in @("lib", "app")) {
+        $source = Join-Path $installDir $sub
+        if (Test-Path $source) {
+            Copy-Item $source (Join-Path $dir $sub) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $generatorTarget = Join-Path $dir "warp-tunnel"
+    New-Item -ItemType Directory -Path $generatorTarget -Force | Out-Null
+    $generatorFiles = @(
+        "warp-tunnel.mjs", "warp-tunnel.cmd", "awg-constants.mjs",
+        "warp-diversity.mjs", "quic.js", "read-secret.ps1",
+        "warpset-settings.json", "README.md"
+    )
+    foreach ($file in $generatorFiles) {
+        $source = Join-Path $WarpTunnelDir $file
+        if (Test-Path $source) {
+            Copy-Item $source (Join-Path $generatorTarget $file) -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $meta = @{
+        from = $FromVersion
+        to = $ToVersion
+        at = (Get-Date).ToString("o")
+    } | ConvertTo-Json
+    [IO.File]::WriteAllText(
+        (Join-Path $dir "meta.json"),
+        $meta,
+        (New-Object Text.UTF8Encoding($false))
+    )
+
+    # Keep the two newest snapshots; older ones are no longer useful.
+    Get-ChildItem -Path $updatesDir -Directory -Filter "rollback-*" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip 2 |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+    Write-Log "Rollback snapshot created: $dir"
+    return $dir
+}
+
+function Register-Watchdog {
+    $watchdog = Join-Path $installDir "watchdog.ps1"
+    if (-not (Test-Path $watchdog)) {
+        Write-Log "WARN: watchdog.ps1 not found, scheduled task not registered."
+        return
+    }
+    $action = 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $watchdog + '\"'
+    $output = & schtasks.exe /Create /TN "WARP AutoContinue Watchdog" /SC MINUTE /MO 5 /TR $action /F 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Write-Log "Watchdog scheduled task registered."
+    } else {
+        Write-Log "WARN: could not register watchdog task: $($output -join ' ')"
+    }
+}
+
 function Restart-Bot {
     $vbs = Join-Path $installDir "start-hidden.vbs"
     if (Test-Path $vbs) {
@@ -198,6 +276,12 @@ try {
     }
     $WarpTunnelDir = [IO.Path]::GetFullPath($WarpTunnelDir).TrimEnd('\')
 
+    try {
+        New-RollbackSnapshot -FromVersion $FromVersion -WarpTunnelDir $WarpTunnelDir | Out-Null
+    } catch {
+        Write-Log "WARN: could not create rollback snapshot: $($_.Exception.Message)"
+    }
+
     if ($WaitPid -gt 0) {
         Write-Log "Waiting for PID $WaitPid to exit..."
         if (-not (Wait-ProcessGone $WaitPid 60)) {
@@ -228,6 +312,7 @@ try {
         "status.json",
         "learning.json",
         "last-warp.json",
+        "pool.json",
         "bot.log",
         "bot.log.1",
         "bot.lock",
@@ -273,6 +358,7 @@ try {
     }
 
     Update-Manifest
+    Register-Watchdog
     Complete-Update
     exit 0
 } catch {

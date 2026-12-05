@@ -47,6 +47,9 @@ if (Test-Path $trayPidFile) {
 }
 Remove-Item $trayPidFile -Force -ErrorAction SilentlyContinue
 
+# Remove the per-user watchdog task so it cannot restart a removed install.
+& schtasks.exe /Delete /TN "WARP AutoContinue Watchdog" /F 2>&1 | Out-Null
+
 Get-Process -Name "WARP AutoContinue" -ErrorAction SilentlyContinue | ForEach-Object {
     try {
         if ($_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase)) {
