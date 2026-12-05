@@ -14,7 +14,7 @@ $script:logFile = Join-Path $script:scriptDir "bot.log"
 $script:stopFlag = Join-Path $script:scriptDir "stop.flag"
 $script:pidFile = Join-Path $script:scriptDir "tray.pid"
 $script:botScript = Join-Path $script:scriptDir "bot.mjs"
-$script:version = "1.2.1"
+$script:version = "1.2.2"
 try {
   $script:version = (Get-Content (Join-Path $script:scriptDir "version.json") -Raw -Encoding UTF8 | ConvertFrom-Json).version
 } catch { }

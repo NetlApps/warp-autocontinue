@@ -55,16 +55,9 @@ function Stop-Bot {
         }
     }
 
-    $trayPidFile = Join-Path $installDir "tray.pid"
-    if (Test-Path $trayPidFile) {
-        $trayPid = 0
-        try { $trayPid = [int]((Get-Content $trayPidFile -Raw -ErrorAction SilentlyContinue).Trim()) } catch { }
-        if ($trayPid -gt 0 -and (Get-Process -Id $trayPid -ErrorAction SilentlyContinue)) {
-            Write-Log "Stopping tray PID $trayPid..."
-            & taskkill.exe /PID $trayPid /T /F 2>&1 | Out-Null
-        }
-    }
-    Remove-Item $trayPidFile -Force -ErrorAction SilentlyContinue
+    # Do not kill the tray here. This script may be a child of the tray when
+    # the update is started from its menu, and taskkill /T would kill the
+    # updater itself. The restarted bot replaces the old tray on startup.
 }
 
 function Find-Node {

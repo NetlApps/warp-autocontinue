@@ -38,7 +38,7 @@ function Get-BotPid {
     return 0
 }
 
-function Stop-BotAndTray {
+function Stop-Bot {
     $botPid = Get-BotPid
     if ($botPid -gt 0 -and (Get-Process -Id $botPid -ErrorAction SilentlyContinue)) {
         Write-Log "Stopping bot PID $botPid..."
@@ -51,16 +51,9 @@ function Stop-BotAndTray {
         }
     }
 
-    $trayPidFile = Join-Path $installDir "tray.pid"
-    if (Test-Path $trayPidFile) {
-        $trayPid = 0
-        try { $trayPid = [int]((Get-Content $trayPidFile -Raw -ErrorAction SilentlyContinue).Trim()) } catch { }
-        if ($trayPid -gt 0 -and (Get-Process -Id $trayPid -ErrorAction SilentlyContinue)) {
-            Write-Log "Stopping tray PID $trayPid..."
-            & taskkill.exe /PID $trayPid /T /F 2>&1 | Out-Null
-        }
-    }
-    Remove-Item $trayPidFile -Force -ErrorAction SilentlyContinue
+    # Do not kill the tray here. This script may be a child of the tray when
+    # the rollback is started from its menu, and taskkill /T would kill the
+    # rollback itself. The restarted bot replaces the old tray on startup.
 }
 
 function Restart-Bot {
@@ -147,7 +140,7 @@ try {
     Write-Log "Snapshot: $($rollback.FullName)"
     Write-Log "WarpTunnelDir: $WarpTunnelDir"
 
-    Stop-BotAndTray
+    Stop-Bot
 
     $exe = Join-Path $installDir "WARP AutoContinue.exe"
     $oldExe = "$exe.before-rollback"
