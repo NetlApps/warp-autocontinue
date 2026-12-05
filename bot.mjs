@@ -1,0 +1,2170 @@
+#!/usr/bin/env node
+
+import fs from "node:fs";
+import path from "node:path";
+import { BOT_DIR, loadConfig } from "./lib/config.mjs";
+import { Logger } from "./lib/log.mjs";
+import {
+  formatDuration,
+  formatTime,
+  getPublicIpInfo,
+  readJson,
+  runProcess,
+  sleep,
+  truncate,
+  writeJsonAtomic,
+} from "./lib/util.mjs";
+import { WgTunnel } from "./lib/wg.mjs";
+import {
+  OpenCode,
+  OpenCodeDb,
+  isFreeLimitMessage,
+  parseMessageRow,
+  waitForPromptOutcome,
+  waitForSessionIdle,
+} from "./lib/opencode.mjs";
+import { WarpGenerator } from "./lib/warp.mjs";
+import { WarpClient } from "./lib/warpclient.mjs";
+import { Tray } from "./lib/tray.mjs";
+import { Learning, formatCombo } from "./lib/learning.mjs";
+import {
+  findNudgeCandidates,
+  findPendingLimitSessions,
+  findPromptRowIdAfter,
+  isLimitResolved,
+} from "./lib/sessions.mjs";
+
+const VERSION = "1.0.0";
+let stopping = false;
+let activeLearning = null;
+
+function printHelp() {
+  console.log(`WARP AutoContinue v${VERSION}
+
+Что делает:
+  Следит за базой OpenCode. Когда free-модель упирается в дневной лимит,
+  генерирует новый WARP-конфиг, добавляет его в WG Tunnel, активирует
+  через демон (без кликов и без окна) и отправляет "продолжай" в ту же сессию.
+
+Запуск:
+  node bot.mjs                     наблюдать (обычно через start-hidden.vbs)
+  node bot.mjs --console           наблюдать с выводом в консоль
+  node bot.mjs --check             проверить окружение
+  node bot.mjs --status            показать состояние и последние строки лога
+  node bot.mjs --stop              попросить бота остановиться
+  node bot.mjs --stop-vpn          выключить VPN (остановить активные туннели)
+  node bot.mjs --recover-now       обработать последний найденный лимит
+  node bot.mjs --simulate-limit    принудительно прогнать весь цикл
+  node bot.mjs --prune             удалить старые конфиги WG Tunnel
+  node bot.mjs --test-prompt <id|active>
+                                   отправить "продолжай" в сессию
+
+Опции:
+  --session <id>     сессия для --simulate-limit
+  --verbose          подробный лог
+  -h, --help         эта справка
+`);
+}
+
+function parseArgs(argv) {
+  const opts = {
+    help: false,
+    check: false,
+    console: false,
+    verbose: false,
+    recoverNow: false,
+    simulateLimit: false,
+    prune: false,
+    testPrompt: null,
+    session: null,
+    status: false,
+    stop: false,
+    stopVpn: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    switch (arg) {
+      case "-h":
+      case "--help":
+        opts.help = true;
+        break;
+      case "--check":
+        opts.check = true;
+        break;
+      case "--console":
+        opts.console = true;
+        break;
+      case "--verbose":
+        opts.verbose = true;
+        opts.console = true;
+        break;
+      case "--recover-now":
+        opts.recoverNow = true;
+        break;
+      case "--simulate-limit":
+        opts.simulateLimit = true;
+        break;
+      case "--prune":
+        opts.prune = true;
+        break;
+      case "--test-prompt": {
+        const value = argv[++i];
+        if (!value) throw new Error("--test-prompt требует id сессии или active");
+        opts.testPrompt = value;
+        break;
+      }
+      case "--session": {
+        const value = argv[++i];
+        if (!value) throw new Error("--session требует id сессии");
+        opts.session = value;
+        break;
+      }
+      case "--status":
+        opts.status = true;
+        break;
+      case "--stop":
+        opts.stop = true;
+        break;
+      case "--stop-vpn":
+        opts.stopVpn = true;
+        break;
+      default:
+        throw new Error(`неизвестный аргумент: ${arg}`);
+    }
+  }
+
+  return opts;
+}
+
+function readState(config) {
+  return readJson(config.stateFile, {}) || {};
+}
+
+function writeState(config, state) {
+  writeJsonAtomic(config.stateFile, state);
+}
+
+function writeStatus(config, data) {
+  try {
+    // Keep the fields that only the watcher knows (sessions, queue counters)
+    // while a rotation writes its own status, so the tray and the EXE do not
+    // lose the session list for the whole rotation.
+    let previous = {};
+    try {
+      previous = JSON.parse(fs.readFileSync(config.statusFile, "utf8")) || {};
+    } catch {
+      previous = {};
+    }
+    if (!previous || typeof previous !== "object" || Array.isArray(previous)) {
+      previous = {};
+    }
+    const learning = activeLearning ? activeLearning.snapshot() : null;
+    writeJsonAtomic(config.statusFile, {
+      ...previous,
+      ...data,
+      learning,
+      updatedAt: Date.now(),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+function isLimitHandled(state, rowid) {
+  const id = Number(rowid) || 0;
+  if (!id) return false;
+  const list = Array.isArray(state?.handledLimitRows)
+    ? state.handledLimitRows
+    : [];
+  return list.includes(id);
+}
+
+function markLimitHandled(state, rowid) {
+  const id = Number(rowid) || 0;
+  if (!id) return;
+  const list = Array.isArray(state.handledLimitRows)
+    ? state.handledLimitRows
+    : [];
+  if (!list.includes(id)) list.push(id);
+  state.handledLimitRows = list.slice(-1000);
+  state.lastHandledLimitRowId = Math.max(
+    Number(state.lastHandledLimitRowId) || 0,
+    id,
+  );
+}
+
+function isProcessAlive(pid) {
+  if (!pid || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+function acquireLock(config, logger) {
+  const lockFile = path.join(BOT_DIR, "bot.lock");
+  if (fs.existsSync(lockFile)) {
+    const pid = Number(fs.readFileSync(lockFile, "utf8").trim());
+    if (isProcessAlive(pid)) {
+      throw new Error(`бот уже запущен (PID ${pid})`);
+    }
+    logger.warn(`Удаляю старый lock-файл (PID ${pid || "?"} не отвечает).`);
+    fs.rmSync(lockFile, { force: true });
+  }
+  fs.writeFileSync(lockFile, String(process.pid), "utf8");
+  return lockFile;
+}
+
+function releaseLock(lockFile) {
+  try {
+    if (fs.readFileSync(lockFile, "utf8").trim() === String(process.pid)) {
+      fs.rmSync(lockFile, { force: true });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function shouldStop(config) {
+  if (stopping) return true;
+  try {
+    if (fs.existsSync(config.stopFlag)) {
+      stopping = true;
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function buildStartRequest(tunnel, row, prefs = {}) {
+  const preferIpv6 = prefs.preferIpv6 ?? Boolean(row.prefer_ipv6);
+  const dynamicDnsRecovery = prefs.dynamicDnsRecovery ?? Boolean(row.is_ddns_tunnel);
+
+  return {
+    name: tunnel.name,
+    quickConfig: tunnel.quickConfig,
+    mode: "VPN",
+    features: {
+      statisticsEnabled: false,
+      statisticsPollIntervalSeconds: 3,
+      seamlessRecoveryEnabled: true,
+      dynamicDnsRecovery,
+    },
+    preferIpv6,
+    ipv6RestoreEnabled: Boolean(row.ipv6_restore_enabled),
+  };
+}
+
+async function waitForTunnelRow(wg, name, timeoutMs, logger) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const row = wg.getTunnelRow(name);
+    if (row) return row;
+    await sleep(300);
+  }
+  throw new Error(`туннель "${name}" не найден в базе WG Tunnel`);
+}
+
+async function ensureOpenCodeAlive(oc, logger, config) {
+  let warned = false;
+  while (!shouldStop(config)) {
+    if (await oc.isAlive()) return true;
+    if (!warned) {
+      logger.warn("OpenCode не отвечает. Жду, пока TUI/сервер запустится...");
+      warned = true;
+    }
+    await sleep(15_000);
+  }
+  return false;
+}
+
+async function ensureIdle(oc, ocDb, sessionId, config, logger) {
+  const idle = await waitForSessionIdle(ocDb, sessionId, config.sessionIdleTimeoutMs, logger);
+  if (idle) return;
+  logger.warn("Сессия всё ещё занята, пробую interrupt...");
+  try {
+    await oc.interrupt(sessionId);
+  } catch (error) {
+    logger.warn(`interrupt не сработал: ${error.message}`);
+  }
+  await sleep(3000);
+}
+
+function hasPromptRow(ocDb, sessionId, baseline, text) {
+  const rows = ocDb.getSessionMessagesAfter(sessionId, baseline).map(parseMessageRow);
+  return rows.some(
+    (row) => row?.type === "user" && String(row.data?.text ?? "").includes(text),
+  );
+}
+
+async function sendPromptWithRetry(oc, ocDb, sessionId, text, config, logger, { confirmMs = config.promptConfirmMs } = {}) {
+  const baseline = ocDb.getMaxRowId();
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    // A previous send may have been queued by OpenCode and written to the
+    // database later. Never send the same prompt twice in that case.
+    if (hasPromptRow(ocDb, sessionId, baseline, text)) return;
+
+    try {
+      await oc.prompt(sessionId, text);
+    } catch (error) {
+      lastError = error;
+      logger.warn(`Промпт не отправился (${attempt}/3): ${error.message}`);
+      await sleep(3000);
+      continue;
+    }
+
+    const deadline = Date.now() + confirmMs;
+    while (Date.now() < deadline) {
+      if (hasPromptRow(ocDb, sessionId, baseline, text)) return;
+      await sleep(500);
+    }
+
+    // The API accepted the prompt. OpenCode may keep it queued until the
+    // current turn ends, so do not resend — just let the outcome wait handle it.
+    logger.info("Промпт принят API и поставлен в очередь — жду, повторно не отправляю.");
+    return;
+  }
+
+  throw lastError ?? new Error("не удалось отправить промпт в OpenCode");
+}
+
+let resumeChain = Promise.resolve();
+
+async function doResumeOtherSessions({
+  config,
+  logger,
+  oc,
+  ocDb,
+  state,
+  excludeSessionId = null,
+}) {
+  if (config.resumeAllSessions === false) return [];
+
+  const pending = findPendingLimitSessions(ocDb, {
+    windowMs: config.resumeSessionsWindowMs,
+    promptText: config.promptText,
+    excludeSessionId,
+    limit: config.resumeSessionsLimit,
+  });
+  if (!pending.length) return [];
+
+  logger.info(
+    `Другие сессии, прерванные лимитом: ${pending.length}. Возобновляю...`,
+  );
+
+  const results = [];
+  const queue = [...pending];
+  const workers = Array.from(
+    { length: Math.min(4, queue.length) },
+    async () => {
+      while (queue.length) {
+        if (shouldStop(config)) return;
+        const item = queue.shift();
+        if (!item) return;
+        try {
+          await sendPromptWithRetry(
+            oc,
+            ocDb,
+            item.sessionId,
+            config.promptText,
+            config,
+            logger,
+            { confirmMs: 2500 },
+          );
+          markLimitHandled(state, item.limitRowId);
+          results.push({ ...item, ok: true });
+          logger.ok(`"${config.promptText}" отправлен в "${item.title}".`);
+        } catch (error) {
+          results.push({ ...item, ok: false, error: error.message });
+          logger.warn(`Не удалось возобновить "${item.title}": ${error.message}`);
+        }
+      }
+    },
+  );
+  await Promise.all(workers);
+
+  writeState(config, state);
+  return results;
+}
+
+async function resumeOtherSessions(args) {
+  // Serialize calls: a background resume started right after the tunnel
+  // becomes healthy and the one after the main prompt must not send the same
+  // "продолжай" twice.
+  const task = resumeChain.then(() => doResumeOtherSessions(args));
+  resumeChain = task.catch(() => {});
+  return task;
+}
+
+/**
+ * If at least one session is actively working and another recent session is
+ * idle after a failed turn, give the idle one a "продолжай" nudge. This covers
+ * the case where the AI stopped in one window while another window kept going.
+ */
+async function nudgeIdleSessions({
+  config,
+  logger,
+  oc,
+  ocDb,
+  state,
+  shouldSkip = null,
+}) {
+  if (config.nudgeIdleSessions === false) return [];
+
+  const { busy, candidates } = findNudgeCandidates(ocDb, {
+    windowMs: config.nudgeWindowMs,
+    promptText: config.promptText,
+    limit: config.nudgeLimit,
+  });
+  if (!busy.length || !candidates.length) return [];
+
+  const nudged =
+    state.nudgedSessions && typeof state.nudgedSessions === "object"
+      ? state.nudgedSessions
+      : {};
+  const now = Date.now();
+  const results = [];
+
+  for (const item of candidates) {
+    if (shouldStop(config)) break;
+    // A limit may arrive while the nudge batch is running; let the queue
+    // handle that session first instead of sending a prompt that will fail.
+    if (shouldSkip && shouldSkip()) break;
+
+    const previous = nudged[item.sessionId];
+    if (
+      previous &&
+      Number(previous.rowId) === item.rowId &&
+      now - (Number(previous.at) || 0) < config.nudgeCooldownMs
+    ) {
+      continue;
+    }
+
+    try {
+      await sendPromptWithRetry(
+        oc,
+        ocDb,
+        item.sessionId,
+        config.promptText,
+        config,
+        logger,
+        { confirmMs: 2500 },
+      );
+      nudged[item.sessionId] = { rowId: item.rowId, at: now };
+      results.push({ ...item, ok: true });
+      logger.ok(
+        `Другая сессия работает, а "${item.title}" простаивает — отправил "${config.promptText}" на всякий случай.`,
+      );
+    } catch (error) {
+      nudged[item.sessionId] = { rowId: item.rowId, at: now };
+      results.push({ ...item, ok: false, error: error.message });
+      logger.warn(`Не удалось подтолкнуть "${item.title}": ${error.message}`);
+    }
+  }
+
+  const recent = Object.entries(nudged)
+    .sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0))
+    .slice(0, 50);
+  state.nudgedSessions = Object.fromEntries(recent);
+  writeState(config, state);
+  return results;
+}
+
+async function sendContinueAndWait({
+  config,
+  logger,
+  oc,
+  ocDb,
+  sessionId,
+  title,
+  lastLimitRowId,
+}) {
+  const alreadyPromptRowId = findPromptRowIdAfter(
+    ocDb,
+    sessionId,
+    lastLimitRowId,
+    config.promptText,
+  );
+  let baseline;
+  if (alreadyPromptRowId) {
+    logger.info(
+      `"${config.promptText}" уже отправлен после лимита — не дублирую.`,
+    );
+    baseline = Math.max(0, alreadyPromptRowId - 1);
+  } else {
+    baseline = ocDb.getMaxRowId();
+    logger.step(`Отправляю "${config.promptText}" в "${title}"...`);
+    await sendPromptWithRetry(oc, ocDb, sessionId, config.promptText, config, logger);
+    logger.info("Промпт принят. Жду ответ...");
+  }
+
+  const outcome = await waitForPromptOutcome(
+    ocDb,
+    sessionId,
+    baseline,
+    config.promptWaitMs,
+    config.promptText,
+    logger,
+  );
+  const rowid = Number(outcome.row?.rowid) || 0;
+  return {
+    ...outcome,
+    lastLimitRowId: Math.max(Number(lastLimitRowId) || 0, rowid),
+  };
+}
+
+/**
+ * If the official Cloudflare WARP client is connected, WG Tunnel cannot create
+ * its own tun interface. In that case rotate only the WARP client's key pair:
+ * the public IP changes, while DNS, endpoint, I1 and AWG stay exactly as they
+ * are. This is the fastest and cleanest "IP-only" path.
+ */
+async function tryWarpClientIpOnly({
+  config,
+  logger,
+  oc,
+  ocDb,
+  warpClient,
+  learning,
+  sessionId,
+  title,
+  event,
+  state: sharedState = null,
+}) {
+  if (!warpClient) return { used: false };
+  if (!(await warpClient.available())) return { used: false };
+
+  let connected = false;
+  try {
+    connected = await warpClient.isConnected();
+  } catch {
+    connected = false;
+  }
+  if (!connected) return { used: false };
+
+  const attempts = Math.max(1, Number(config.ipOnlyAttempts) || 1);
+  logger.info(
+    `IP-only: активен Cloudflare WARP — меняю только ключи и публичный IP (до ${attempts} попыток).`,
+  );
+  writeStatus(config, {
+    state: "rotating",
+    mode: "ip-only",
+    provider: "warp-cli",
+    sessionId,
+    title,
+    attempt: 1,
+    at: Date.now(),
+  });
+
+  let result;
+  try {
+    result = await warpClient.changeIp({ attempts });
+  } catch (error) {
+    logger.warn(`Смена IP через Cloudflare WARP: ${error.message}`);
+    return { used: true, ok: false, error: error.message };
+  }
+
+  if (!result.ok) {
+    logger.warn(
+      `Cloudflare WARP не сменил IP: ${result.error || "IP не изменился"}.`,
+    );
+    return { used: true, ok: false, error: result.error };
+  }
+
+  const beforeIp = result.before?.ip ?? result.before?.ip4 ?? null;
+  const ip = result.after?.ip ?? result.after?.ip4 ?? null;
+  writeStatus(config, {
+    state: "rotating",
+    mode: "ip-only",
+    provider: "warp-cli",
+    sessionId,
+    title,
+    attempt: 1,
+    ip,
+    beforeIp,
+    at: Date.now(),
+  });
+
+  let outcome;
+  try {
+    outcome = await sendContinueAndWait({
+      config,
+      logger,
+      oc,
+      ocDb,
+      sessionId,
+      title,
+      lastLimitRowId: Number(event.rowid) || 0,
+    });
+  } catch (error) {
+    logger.fail(`После смены IP: ${error.message}`);
+    return { used: true, ok: false, error: error.message };
+  }
+
+  if (outcome.outcome === "limit") {
+    logger.warn("После смены IP снова лимит — перехожу к WG Tunnel.");
+    return {
+      used: true,
+      ok: false,
+      outcome: "limit",
+      lastLimitRowId: outcome.lastLimitRowId,
+    };
+  }
+
+  if (outcome.outcome === "error") {
+    logger.warn(
+      `Модель вернула ошибку: ${outcome.error?.message || "unknown"}.`,
+    );
+    return {
+      used: true,
+      ok: false,
+      outcome: "error",
+      lastLimitRowId: outcome.lastLimitRowId,
+    };
+  }
+
+  logger.ok(
+    outcome.outcome === "success"
+      ? "Лимит снят после смены IP."
+      : "Ответ пошёл после смены IP (ожидание истекло, считаю успехом).",
+  );
+
+  const state = sharedState ?? readState(config);
+  markLimitHandled(state, outcome.lastLimitRowId);
+  state.lastSeenRowId = Math.max(
+    Number(state.lastSeenRowId) || 0,
+    Number(event.rowid) || 0,
+  );
+  state.lastRotation = {
+    at: Date.now(),
+    mode: "ip-only",
+    provider: "warp-cli",
+    beforeIp,
+    ip,
+    attempt: result.attempts ?? 1,
+  };
+  writeState(config, state);
+
+  const resumed = await resumeOtherSessions({
+    config,
+    logger,
+    oc,
+    ocDb,
+    state,
+    excludeSessionId: sessionId,
+  });
+  const resumedOk = resumed.filter((item) => item.ok);
+  if (resumedOk.length) {
+    logger.ok(
+      `Возобновил ещё сессий: ${resumedOk.length} (${resumedOk
+        .map((item) => item.title)
+        .join(", ")}).`,
+    );
+  }
+
+  const memory = learning?.summary();
+  writeStatus(config, {
+    state: "watching",
+    mode: "ip-only",
+    provider: "warp-cli",
+    sessionId,
+    title,
+    ip,
+    beforeIp,
+    resumed: resumedOk.length,
+    resumedTitles: resumedOk.map((item) => item.title),
+    bestDns: memory?.best ?? null,
+    bestEndpoint: memory?.bestEndpoint ?? null,
+    bestVariant: memory?.bestVariant ?? null,
+    bestAwg: memory?.bestAwg ?? null,
+    bestCombo: memory?.bestCombo ? formatCombo(memory.bestCombo) : null,
+    bestOrder: memory?.order ?? null,
+    at: Date.now(),
+  });
+
+  return { used: true, ok: true };
+}
+
+async function handleLimit({
+  event,
+  config,
+  logger,
+  oc,
+  ocDb,
+  wg,
+  warp,
+  warpClient,
+  learning,
+  state: sharedState = null,
+}) {
+  const sessionId = event.session_id;
+  const title = ocDb.getSessionTitle(sessionId) || sessionId;
+  const retryAfter = event.data?.error?.retryAfterMs;
+  const state = sharedState ?? readState(config);
+
+  logger.warn(
+    `Лимит free-моделей в сессии "${title}"` +
+      (retryAfter ? ` (по данным OpenCode сброс через ${formatDuration(retryAfter)})` : ""),
+  );
+  writeStatus(config, { state: "limit", sessionId, title, attempt: 0, at: Date.now() });
+
+  if (!(await ensureOpenCodeAlive(oc, logger, config))) return false;
+
+  try {
+    await oc.getSession(sessionId);
+  } catch (error) {
+    logger.fail(`Сессия ${sessionId} недоступна: ${error.message}`);
+    return false;
+  }
+
+  await ensureIdle(oc, ocDb, sessionId, config, logger);
+
+  let attempt = 0;
+  let lastLimitRowId = Number(event.rowid) || 0;
+  let previousChoice = null;
+  const triedCombos = new Set();
+  let skipDelay = false;
+  const handleStartedAt = Date.now();
+  const handleDeadline =
+    handleStartedAt + Math.max(60_000, Number(config.maxHandleMs) || 8 * 60_000);
+
+  // "IP-only" mode: keep the best known DNS/endpoint/I1/AWG and regenerate
+  // only the WARP config. Fresh keys get a new WARP IP, which is usually
+  // enough to clear the free limit. If it does not help, fall back to the
+  // full smart rotation below.
+  const ipOnlyEnabled = config.ipOnlyRotation !== false;
+  const ipOnlyAttempts = Math.max(0, Number(config.ipOnlyAttempts) || 0);
+  // Keep the settings of the tunnel that is actually running. The last
+  // successful rotation is the tunnel the bot started, so reusing its
+  // DNS/endpoint/I1/AWG changes only the WARP keys (and the public IP).
+  // Fall back to the best known combination when there is no such record.
+  const lastRotation = state.lastRotation;
+  const lastBase =
+    ipOnlyEnabled &&
+    lastRotation &&
+    lastRotation.provider === "wg-tunnel" &&
+    lastRotation.dns &&
+    !(config.blockedDns || []).includes(lastRotation.dns) &&
+    lastRotation.endpoint &&
+    lastRotation.variant != null &&
+    lastRotation.awg != null
+      ? {
+          dns: lastRotation.dns,
+          endpointPrefix: lastRotation.endpoint,
+          variant: String(lastRotation.variant),
+          awg: String(lastRotation.awg),
+          key: `${lastRotation.dns}|${lastRotation.endpoint}|${lastRotation.variant}|${lastRotation.awg}`,
+        }
+      : null;
+  const ipOnlyBase =
+    ipOnlyEnabled && learning ? lastBase ?? learning.bestCombo() : null;
+  let ipOnlyUsed = 0;
+  let ipOnlyLogged = false;
+  let knownIp = null;
+
+  // If the official Cloudflare WARP client is the active VPN, WG Tunnel
+  // cannot create its own tun interface. Rotate the WARP client's keys first:
+  // only the public IP changes, all other settings stay the same. If that
+  // does not clear the limit, disconnect it and let WG Tunnel take over.
+  if (ipOnlyEnabled && ipOnlyAttempts > 0 && warpClient) {
+    let wgActive = false;
+    try {
+      const wgStatus = await wg.getStatus();
+      wgActive = (wgStatus.activeTunnels || []).length > 0;
+    } catch {
+      wgActive = false;
+    }
+
+    if (!wgActive) {
+      const clientResult = await tryWarpClientIpOnly({
+        config,
+        logger,
+        oc,
+        ocDb,
+        warpClient,
+        learning,
+        sessionId,
+        title,
+        event,
+        state,
+      });
+
+      if (clientResult.used) {
+        if (clientResult.ok) return true;
+
+        if (clientResult.lastLimitRowId) {
+          lastLimitRowId = Math.max(
+            lastLimitRowId,
+            Number(clientResult.lastLimitRowId) || 0,
+          );
+        }
+
+        let stillConnected = false;
+        try {
+          stillConnected = await warpClient.isConnected();
+        } catch {
+          stillConnected = false;
+        }
+        if (stillConnected) {
+          logger.info(
+            "Отключаю Cloudflare WARP, чтобы WG Tunnel смог создать свой туннель...",
+          );
+          try {
+            await warpClient.disconnect();
+          } catch (error) {
+            logger.warn(`Не удалось отключить Cloudflare WARP: ${error.message}`);
+          }
+          await sleep(2000);
+        }
+      }
+    }
+  }
+
+  while (!shouldStop(config) && Date.now() < handleDeadline) {
+    attempt++;
+
+    if (attempt > 1 && !skipDelay) {
+      const delay =
+        attempt <= config.fastAttempts
+          ? config.attemptDelayMs
+          : Math.min(
+              config.maxAttemptDelayMs,
+              config.attemptDelayMs + (attempt - config.fastAttempts) * 5_000,
+            );
+      logger.info(`Пауза ${formatDuration(delay)} перед попыткой ${attempt}...`);
+      await sleep(delay);
+    }
+    skipDelay = false;
+
+    if (shouldStop(config)) break;
+
+    let choice = {
+      dns: null,
+      endpointPrefix: null,
+      variant: null,
+      awg: null,
+      comboKey: null,
+      strategy: null,
+    };
+    let mode = "smart";
+    const useIpOnly =
+      ipOnlyEnabled && ipOnlyBase && ipOnlyUsed < ipOnlyAttempts;
+
+    if (useIpOnly) {
+      ipOnlyUsed += 1;
+      mode = "ip-only";
+      choice = {
+        dns: ipOnlyBase.dns,
+        endpointPrefix: ipOnlyBase.endpointPrefix,
+        variant: String(ipOnlyBase.variant),
+        awg: String(ipOnlyBase.awg),
+        comboKey: ipOnlyBase.key,
+        strategy: "ip-only",
+      };
+
+      if (!ipOnlyLogged) {
+        logger.info(
+          `IP-only: текущий профиль ${formatCombo(ipOnlyBase)} — меняю только WARP-ключи (IP), без перебора настроек.`,
+        );
+        ipOnlyLogged = true;
+      } else {
+        logger.info(
+          `IP-only (${ipOnlyUsed}/${ipOnlyAttempts}): ещё один новый IP с тем же профилем.`,
+        );
+      }
+    } else if (config.smartDns !== false && learning) {
+      if (ipOnlyBase?.key) triedCombos.add(ipOnlyBase.key);
+      if (ipOnlyLogged) {
+        logger.warn(
+          `IP-only не снял лимит за ${ipOnlyAttempts} попытки — перехожу к умному перебору.`,
+        );
+        ipOnlyLogged = false;
+      }
+      choice = learning.chooseConfig({
+        avoidCombos: triedCombos,
+        previous: previousChoice,
+      });
+      if (choice.comboKey) triedCombos.add(choice.comboKey);
+    }
+    previousChoice = choice;
+
+    // For IP-only rotation it is not enough to create a new WARP config: the
+    // public address may stay the same (Cloudflare often keeps the IPv4 and
+    // only changes the IPv6). Measure the address that is actually in use
+    // before generating keys, then compare it once the tunnel is healthy.
+    let ipBefore = null;
+    let ipBeforePromise = null;
+    if (mode === "ip-only") {
+      // The address measured after the previous IP-only attempt is the new
+      // "before" for this one. Reusing it saves a slow IPv6 probe.
+      if (knownIp) {
+        ipBefore = knownIp;
+        if (ipBefore?.ip4 || ipBefore?.ip6) {
+          logger.info(
+            `IP-only: текущий IP — IPv6 ${ipBefore.ip6 ?? "нет"}, IPv4 ${ipBefore.ip4 ?? "нет"}.`,
+          );
+        }
+      } else {
+        // Run the public-IP probe in parallel with config generation.
+        ipBeforePromise = getPublicIpInfo(logger);
+      }
+    }
+
+    const { dns, endpointPrefix, variant, awg } = choice;
+    const memory = learning?.summary();
+    writeStatus(config, {
+      state: "rotating",
+      sessionId,
+      title,
+      attempt,
+      mode,
+      provider: "wg-tunnel",
+      dns,
+      endpoint: endpointPrefix,
+      variant,
+      awg,
+      strategy: choice.strategy,
+      combo: choice.comboKey,
+      bestDns: memory?.best ?? null,
+      bestEndpoint: memory?.bestEndpoint ?? null,
+      bestVariant: memory?.bestVariant ?? null,
+      bestAwg: memory?.bestAwg ?? null,
+      bestCombo: memory?.bestCombo ? formatCombo(memory.bestCombo) : null,
+      bestOrder: memory?.order ?? null,
+      at: Date.now(),
+    });
+
+    let tunnel = null;
+    let row = null;
+    let startedOk = false;
+    let recordedStart = false;
+
+    try {
+      const [measuredIp, generated] = await Promise.all([
+        ipBeforePromise ?? Promise.resolve(null),
+        warp.generate({ dns, endpointPrefix, variant, awg }),
+      ]);
+      if (measuredIp) {
+        ipBefore = measuredIp;
+        if (ipBefore?.ip4 || ipBefore?.ip6) {
+          logger.info(
+            `IP-only: текущий IP — IPv6 ${ipBefore.ip6 ?? "нет"}, IPv4 ${ipBefore.ip4 ?? "нет"}.`,
+          );
+        }
+      }
+      tunnel = generated;
+      row = await waitForTunnelRow(wg, tunnel.name, 10_000, logger);
+      logger.ok(
+        `Новый туннель: ${tunnel.name} (id ${row.id}), ` +
+          `endpoint ${tunnel.endpointPrefix ?? endpointPrefix ?? "?"}, ` +
+          `I1 v${tunnel.variant ?? variant ?? "?"}, AWG ${tunnel.awgLevel ?? awg ?? "?"}`,
+      );
+
+      if (learning) {
+        const chosenDns = tunnel.dnsName ?? dns;
+        const chosenEndpoint = tunnel.endpointPrefix ?? endpointPrefix;
+        const chosenVariant = tunnel.variant ?? variant;
+        const chosenAwg = tunnel.awgLevel ?? awg;
+
+        // An IP-only attempt deliberately keeps the same DNS/endpoint/I1/AWG
+        // and changes only the WARP keys. Its outcome says nothing about the
+        // quality of the combination, so it must not skew combo/profile stats.
+        if (mode !== "ip-only") {
+          learning.recordStart({
+            dns: chosenDns,
+            endpointPrefix: chosenEndpoint,
+            name: tunnel.name,
+            variant: chosenVariant,
+            awg: chosenAwg,
+            tunnelId: row.id,
+            strategy: choice.strategy,
+          });
+          recordedStart = true;
+        } else {
+          learning.recordStrategyAttempt("ip-only");
+        }
+
+        const comboStats = choice.comboKey
+          ? learning.stats("combos", choice.comboKey)
+          : null;
+        logger.info(
+          `Выбор: DNS ${chosenDns ?? "?"} (${learning.score("profiles", chosenDns).toFixed(2)}), ` +
+            `endpoint ${chosenEndpoint ?? "?"} (${learning.score("endpoints", chosenEndpoint).toFixed(2)}), ` +
+            `I1 v${chosenVariant ?? "?"}, AWG ${chosenAwg ?? "?"}` +
+            (choice.strategy ? ` — ${choice.strategy}` : "") +
+            (comboStats
+              ? `, комбинация ${comboStats.successes}/${comboStats.attempts}`
+              : ""),
+        );
+      }
+
+      const forcePreferIpv6 = config.tunnelPreferIpv6 !== false;
+      const forceDdns = config.tunnelDdnsAutoUpdate !== false;
+      const preferIpv6 = forcePreferIpv6 || Boolean(row.prefer_ipv6);
+      const dynamicDns = forceDdns || Boolean(row.is_ddns_tunnel);
+
+      if (forcePreferIpv6 || forceDdns) {
+        try {
+          const changed = await wg.setTunnelPreferences(row.id, {
+            preferIpv6,
+            isDdns: dynamicDns,
+          });
+          if (changed) {
+            const labels = [];
+            if (preferIpv6) labels.push("Prefer IPv6");
+            if (dynamicDns) labels.push("Dynamic DNS auto-update");
+            logger.ok(`Настройки ${tunnel.name}: ${labels.join(", ")}`);
+          } else {
+            logger.warn(`Туннель ${row.id} не найден при обновлении настроек.`);
+          }
+        } catch (error) {
+          logger.warn(`Не удалось сохранить настройки ${tunnel.name}: ${error.message}`);
+        }
+      }
+
+      await wg.stopOthers(row.id);
+
+      logger.step(`Запускаю туннель ${row.id} через демон WG Tunnel...`);
+      await wg.startTunnel(
+        row.id,
+        buildStartRequest(tunnel, row, { preferIpv6, dynamicDnsRecovery: dynamicDns }),
+      );
+      await wg.waitForHealthy(row.id, config.tunnelStartTimeoutMs, {
+        establishTimeoutMs: config.tunnelEstablishTimeoutMs,
+      });
+      startedOk = true;
+      logger.ok(`Туннель ${row.id} активен (HEALTHY)`);
+
+      let keptNames = null;
+      if (config.keepTunnels > 0) {
+        try {
+          const pruned = await wg.pruneTunnels({
+            keep: config.keepTunnels,
+            activeId: row.id,
+          });
+          keptNames = pruned.names;
+          if (pruned.deleted > 0) {
+            logger.ok(
+              `Удалил старых конфигов: ${pruned.deleted}. Осталось: ${pruned.kept}.`,
+            );
+          }
+        } catch (error) {
+          logger.warn(`Не удалось удалить старые конфиги: ${error.message}`);
+        }
+      }
+
+      if (config.pruneConfigFiles && keptNames?.length) {
+        try {
+          const files = warp.pruneConfigs(keptNames, config.keepTunnels);
+          if (files.deleted > 0) {
+            logger.ok(`Удалил старых .conf: ${files.deleted}. Осталось: ${files.kept}.`);
+          }
+        } catch (error) {
+          logger.warn(`Не удалось удалить старые .conf: ${error.message}`);
+        }
+      }
+
+      let ipAfter = null;
+      if (mode === "ip-only") {
+        ipAfter = await getPublicIpInfo(logger);
+        knownIp = ipAfter;
+        const before4 = ipBefore?.ip4 ?? null;
+        const after4 = ipAfter?.ip4 ?? null;
+        const before6 = ipBefore?.ip6 ?? null;
+        const after6 = ipAfter?.ip6 ?? null;
+        const changed4 = Boolean(before4 && after4 && before4 !== after4);
+        const changed6 = Boolean(before6 && after6 && before6 !== after6);
+        const comparable = Boolean((before4 && after4) || (before6 && after6));
+        const details = [];
+        if (before6 || after6) {
+          details.push(`IPv6 ${before6 ?? "нет"} → ${after6 ?? "нет"}`);
+        }
+        if (before4 || after4) {
+          details.push(`IPv4 ${before4 ?? "нет"} → ${after4 ?? "нет"}`);
+        }
+
+        if (comparable && !changed4 && !changed6) {
+          logger.warn(
+            `IP-only: публичный IP не изменился (${details.join(", ")}) — ` +
+              `не отправляю «продолжай», меняю WARP дальше.`,
+          );
+          if (learning) learning.recordStrategyResult("ip-only", "unknown");
+          continue;
+        }
+        if (changed4 || changed6) {
+          logger.ok(`IP-only: публичный IP изменён (${details.join(", ")}).`);
+        }
+      }
+
+      if (config.verifyPublicIp && !ipAfter) {
+        getPublicIpInfo(logger)
+          .then((info) => {
+            const parts = [];
+            if (info?.ip4) parts.push(`IPv4 ${info.ip4}`);
+            if (info?.ip6) parts.push(`IPv6 ${info.ip6}`);
+            if (parts.length) {
+              logger.info(`Внешний IP после смены WARP: ${parts.join(", ")}`);
+            }
+          })
+          .catch(() => {});
+      }
+
+      // The fresh WARP IP is already up. Wake the other sessions that were
+      // stopped by the limit in parallel, without delaying this session's
+      // prompt. The queue will still skip them because their rows become
+      // handled here.
+      const otherResumePromise = resumeOtherSessions({
+        config,
+        logger,
+        oc,
+        ocDb,
+        state,
+        excludeSessionId: sessionId,
+      })
+        .then((resumed) => {
+          const ok = resumed.filter((item) => item.ok);
+          if (ok.length) {
+            logger.ok(
+              `Возобновил ещё сессий: ${ok.length} (${ok
+                .map((item) => item.title)
+                .join(", ")}).`,
+            );
+          }
+          return resumed;
+        })
+        .catch((error) => {
+          logger.warn(`Возобновление других сессий: ${error.message}`);
+          return [];
+        });
+
+      const outcome = await sendContinueAndWait({
+        config,
+        logger,
+        oc,
+        ocDb,
+        sessionId,
+        title,
+        lastLimitRowId,
+      });
+      lastLimitRowId = outcome.lastLimitRowId;
+
+      if (outcome.outcome === "limit") {
+        if (learning) {
+          if (mode === "ip-only") learning.recordStrategyResult("ip-only", "limit");
+          else learning.recordResult(tunnel.name, "limit");
+        }
+        logger.warn(`Снова лимит (попытка ${attempt}). Кручу WARP дальше.`);
+        writeStatus(config, {
+          state: "limit-again",
+          sessionId,
+          title,
+          attempt,
+          mode,
+          provider: "wg-tunnel",
+          dns: tunnel.dnsName ?? dns,
+          endpoint: tunnel.endpointPrefix ?? endpointPrefix,
+          variant: tunnel.variant ?? variant,
+          awg: tunnel.awgLevel ?? awg,
+          strategy: choice.strategy,
+          combo: choice.comboKey,
+          bestDns: learning?.summary().best ?? null,
+          bestEndpoint: learning?.summary().bestEndpoint ?? null,
+          bestCombo: learning?.summary().bestCombo
+            ? formatCombo(learning.summary().bestCombo)
+            : null,
+          bestOrder: learning?.summary().order ?? null,
+          at: Date.now(),
+        });
+        continue;
+      }
+
+      if (outcome.outcome === "error") {
+        if (learning) {
+          if (mode === "ip-only") learning.recordStrategyResult("ip-only", "error");
+          else learning.recordResult(tunnel.name, "error");
+        }
+        logger.warn(
+          `Модель вернула ошибку: ${outcome.error?.message || "unknown"}. Пробую ещё.`,
+        );
+        continue;
+      }
+
+      if (learning) {
+        if (mode === "ip-only") learning.recordStrategyResult("ip-only", "success");
+        else learning.recordResult(tunnel.name, "success");
+      }
+      logger.ok(
+        outcome.outcome === "success"
+          ? "Лимит снят, ответ пошёл."
+          : "Ответ пошёл (ожидание истекло, считаю успехом).",
+      );
+
+      markLimitHandled(state, lastLimitRowId);
+      // Do not jump to the newest row: messages from other sessions that
+      // arrived while WARP was rotating still need to be scanned.
+      state.lastSeenRowId = Math.max(
+        Number(state.lastSeenRowId) || 0,
+        Number(event.rowid) || 0,
+      );
+      state.lastRotation = {
+        at: Date.now(),
+        name: tunnel.name,
+        id: row.id,
+        mode,
+        provider: "wg-tunnel",
+        beforeIp: ipBefore?.ip ?? null,
+        ip: ipAfter?.ip ?? null,
+        dns: tunnel.dnsName ?? dns,
+        endpoint: tunnel.endpointPrefix ?? endpointPrefix,
+        variant: tunnel.variant ?? variant,
+        awg: tunnel.awgLevel ?? awg,
+        strategy: choice.strategy,
+        attempt,
+      };
+      writeState(config, state);
+
+      const resumed = await otherResumePromise;
+      const resumedOk = resumed.filter((item) => item.ok);
+      if (resumedOk.length) {
+        logger.ok(
+          `Возобновил ещё сессий: ${resumedOk.length} (${resumedOk
+            .map((item) => item.title)
+            .join(", ")}).`,
+        );
+      }
+
+      const finalMemory = learning?.summary();
+      writeStatus(config, {
+        state: "watching",
+        sessionId,
+        title,
+        attempt,
+        mode,
+        provider: "wg-tunnel",
+        tunnel: tunnel.name,
+        tunnelId: row.id,
+        ip: ipAfter?.ip ?? null,
+        beforeIp: ipBefore?.ip ?? null,
+        dns: tunnel.dnsName ?? dns,
+        endpoint: tunnel.endpointPrefix ?? endpointPrefix,
+        variant: tunnel.variant ?? variant,
+        awg: tunnel.awgLevel ?? awg,
+        strategy: choice.strategy,
+        combo: choice.comboKey,
+        resumed: resumedOk.length,
+        resumedTitles: resumedOk.map((item) => item.title),
+        bestDns: finalMemory?.best ?? null,
+        bestEndpoint: finalMemory?.bestEndpoint ?? null,
+        bestVariant: finalMemory?.bestVariant ?? null,
+        bestAwg: finalMemory?.bestAwg ?? null,
+        bestCombo: finalMemory?.bestCombo
+          ? formatCombo(finalMemory.bestCombo)
+          : null,
+        bestOrder: finalMemory?.order ?? null,
+        at: Date.now(),
+      });
+
+      return true;
+    } catch (error) {
+      logger.fail(`Попытка ${attempt}: ${error.message}`);
+
+      if (learning && tunnel) {
+        if (mode === "ip-only") {
+          // Keys/IP changed, settings did not: keep this out of combo stats.
+          learning.recordStrategyResult(
+            "ip-only",
+            error.establishing ? "establishing" : "error",
+          );
+        } else {
+          if (!recordedStart) {
+            // The tunnel was generated but the DB row was not found in time.
+            // Remember the attempt so this route still gets its failure recorded.
+            learning.recordStart({
+              dns: tunnel.dnsName ?? dns,
+              endpointPrefix: tunnel.endpointPrefix ?? endpointPrefix,
+              name: tunnel.name,
+              variant: tunnel.variant ?? variant,
+              awg: tunnel.awgLevel ?? awg,
+              tunnelId: null,
+              strategy: choice.strategy,
+            });
+          }
+          if (error.establishing) learning.recordResult(tunnel.name, "establishing");
+          else if (!startedOk) learning.recordResult(tunnel.name, "start-error");
+          else learning.recordResult(tunnel.name, "error");
+        }
+      }
+
+      if (!startedOk && row) {
+        const reason = error.establishing
+          ? `завис в ${error.state || "STARTING"}`
+          : "не запустился";
+        logger.warn(`Удаляю проблемный конфиг ${tunnel?.name ?? row.id}: ${reason}.`);
+        try {
+          const removed = await wg.deleteTunnel(row.id);
+          if (removed.deleted) {
+            logger.ok(`Конфиг ${removed.name} удалён из WG Tunnel.`);
+          }
+        } catch (removeError) {
+          logger.warn(`Не удалось удалить конфиг ${row.id}: ${removeError.message}`);
+        }
+        if (tunnel?.name) warp.removeConfig(tunnel.name);
+        skipDelay = true;
+      }
+
+      writeStatus(config, {
+        state: "error",
+        sessionId,
+        title,
+        attempt,
+        mode,
+        provider: "wg-tunnel",
+        dns: tunnel?.dnsName ?? dns,
+        endpoint: tunnel?.endpointPrefix ?? endpointPrefix,
+        strategy: choice.strategy,
+        combo: choice.comboKey,
+        error: error.message,
+        at: Date.now(),
+      });
+
+      if (error.rateLimited) {
+        logger.warn(
+          `Генератор WARP ограничил запросы. Пауза ${formatDuration(config.warpRateLimitPauseMs)}...`,
+        );
+        await sleep(config.warpRateLimitPauseMs);
+      }
+    }
+  }
+
+  if (!shouldStop(config)) {
+    logger.warn(
+      `Не удалось снять лимит за ${formatDuration(Date.now() - handleStartedAt)} — ` +
+        `вернусь к этой сессии позже, продолжаю следить за остальными.`,
+    );
+  }
+  return false;
+}
+
+function recentSessionSummary(ocDb, limit = 12) {
+  try {
+    return ocDb.getRecentSessions(limit).map((info) => {
+      const latest = parseMessageRow(ocDb.getLatestForSession(info.id));
+      return {
+        id: info.id,
+        title: info.title || info.id,
+        busy: Number(info.time_busy) > Number(info.time_idle),
+        type: latest?.type ?? null,
+        finish: latest?.data?.finish ?? null,
+        outcome: latest?.data?.outcome ?? null,
+        at: latest?.time_created ?? null,
+        limit: latest ? isFreeLimitMessage(latest) : false,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function watch({ config, logger, oc, ocDb, wg, warp, warpClient, learning }) {
+  const state = readState(config);
+  const watchStartedAt = Date.now();
+  const staleBefore = watchStartedAt - config.recoverWindowMs;
+  const firstRun =
+    !Number.isFinite(Number(state.lastSeenRowId)) || Number(state.lastSeenRowId) <= 0;
+
+  if (!Array.isArray(state.handledLimitRows)) {
+    state.handledLimitRows =
+      Number(state.lastHandledLimitRowId) > 0
+        ? [Number(state.lastHandledLimitRowId)]
+        : [];
+  }
+
+  if (firstRun) {
+    state.lastSeenRowId = ocDb.getMaxRowId();
+    state.lastHandledLimitRowId = Number(state.lastHandledLimitRowId) || 0;
+    writeState(config, state);
+    logger.info(
+      `Первый запуск: запомнил позицию ${state.lastSeenRowId}. Старые лимиты не трогаю.`,
+    );
+    logger.info("Если лимит уже случился: node bot.mjs --recover-now");
+  }
+
+  const pending = new Map();
+  const active = new Map();
+  const knownSessions = new Set();
+  try {
+    for (const info of ocDb.getRecentSessions(300)) knownSessions.add(info.id);
+  } catch {
+    // ignore
+  }
+
+  let queueBusy = false;
+  let queuePromise = null;
+  let nudgeBusy = false;
+  let lastNudge = 0;
+  let lastHeartbeat = 0;
+  let lastStatusAt = 0;
+  let lastStateWrite = 0;
+
+  const writeStateSoon = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastStateWrite < 1000) return;
+    lastStateWrite = now;
+    writeState(config, state);
+  };
+
+  const writeWatching = (extra = {}) => {
+    const sessionsNow = recentSessionSummary(ocDb);
+    writeStatus(config, {
+      state: "watching",
+      position: state.lastSeenRowId,
+      sessions: sessionsNow,
+      sessionsCount: knownSessions.size,
+      pending: pending.size,
+      active: active.size,
+      bestDns: learning?.summary().best ?? null,
+      // The watcher is not tied to one session; do not keep the last
+      // rotation's session in the status while it is only watching.
+      sessionId: null,
+      title: null,
+      ...extra,
+      at: Date.now(),
+    });
+  };
+
+  const enqueueLimit = (event) => {
+    const sessionId = event.session_id;
+    const existing = pending.get(sessionId);
+    if (existing) {
+      if (Number(event.rowid) > Number(existing.event.rowid)) {
+        existing.event = event;
+        existing.notBefore = 0;
+      }
+      return false;
+    }
+
+    pending.set(sessionId, { event, notBefore: 0, attempts: 0 });
+    return true;
+  };
+
+  const processQueue = () => {
+    if (queueBusy) return queuePromise;
+
+    queueBusy = true;
+    const task = (async () => {
+      try {
+        while (!shouldStop(config)) {
+          const now = Date.now();
+          let picked = null;
+          for (const entry of pending.entries()) {
+            if (entry[1].notBefore <= now) {
+              picked = entry;
+              break;
+            }
+          }
+          if (!picked) break;
+
+          const [sessionId, item] = picked;
+          pending.delete(sessionId);
+
+          if (isLimitHandled(state, item.event.rowid)) continue;
+
+          if (isLimitResolved(ocDb, item.event)) {
+            markLimitHandled(state, item.event.rowid);
+            writeStateSoon(true);
+            continue;
+          }
+
+          const title = ocDb.getSessionTitle(sessionId) || sessionId;
+          active.set(sessionId, item);
+          logger.info(
+            `Очередь: беру "${title}" (в очереди ${pending.size}, в работе ${active.size}).`,
+          );
+
+          let ok = false;
+          try {
+            ok = await handleLimit({
+              event: item.event,
+              config,
+              logger,
+              oc,
+              ocDb,
+              wg,
+              warp,
+              warpClient,
+              learning,
+              state,
+            });
+          } catch (error) {
+            logger.fail(`Обработка лимита в "${title}": ${error.message}`);
+          } finally {
+            active.delete(sessionId);
+          }
+
+          if (ok) {
+            markLimitHandled(state, item.event.rowid);
+            logger.ok(`Очередь: "${title}" обработана. Осталось: ${pending.size}.`);
+          } else if (!shouldStop(config)) {
+            item.attempts += 1;
+            const maxAttempts = Math.max(1, Number(config.limitRetryMax) || 10);
+            if (item.attempts <= maxAttempts) {
+              const delay = Math.max(5000, Number(config.limitRetryDelayMs) || 60_000);
+              item.notBefore = Date.now() + delay;
+              pending.set(sessionId, item);
+              logger.warn(
+                `Очередь: "${title}" не удалось обработать ` +
+                  `(попытка ${item.attempts}/${maxAttempts}) — повтор через ${formatDuration(delay)}.`,
+              );
+            } else {
+              markLimitHandled(state, item.event.rowid);
+              logger.warn(
+                `Очередь: "${title}" — слишком много неудач, жду нового лимита.`,
+              );
+            }
+          }
+
+          writeStateSoon(true);
+          // Refresh the watching snapshot right away so the tray and the EXE
+          // do not keep showing "rotating" without the queue counters.
+          writeWatching();
+        }
+      } finally {
+        queueBusy = false;
+      }
+    })();
+
+    queuePromise = task;
+    task
+      .finally(() => {
+        if (queuePromise === task) queuePromise = null;
+      })
+      .catch(() => {});
+
+    return task;
+  };
+
+  if (config.autoRecoverRecent) {
+    const latest = parseMessageRow(ocDb.getLatestLimit());
+    if (
+      latest &&
+      !isLimitHandled(state, latest.rowid) &&
+      Number(latest.rowid) > Number(state.lastHandledLimitRowId || 0)
+    ) {
+      const age = Date.now() - Number(latest.time_created);
+      const sessionLatest = parseMessageRow(ocDb.getLatestForSession(latest.session_id));
+      const resolved = isLimitResolved(ocDb, latest);
+      const sessionIdle =
+        sessionLatest?.type === "idle" ||
+        (sessionLatest?.type === "compaction" &&
+          sessionLatest.data?.status === "failed");
+
+      if (age >= config.recoverWindowMs || resolved) {
+        markLimitHandled(state, latest.rowid);
+        writeState(config, state);
+      } else if (sessionIdle) {
+        logger.warn("Найден необработанный недавний лимит — ставлю в очередь.");
+        state.lastSeenRowId = Math.max(
+          Number(state.lastSeenRowId) || 0,
+          Number(latest.rowid) || 0,
+        );
+        writeState(config, state);
+        enqueueLimit(latest);
+      } else {
+        logger.info("Недавний лимит есть, но сессия сейчас работает — не вмешиваюсь.");
+      }
+    }
+
+    // The single "latest limit" check above can miss an unresolved limit in
+    // another session if the bot was restarted. Sweep every recent session
+    // that stopped on the limit and put the unresolved ones into the queue.
+    try {
+      const sweep = findPendingLimitSessions(ocDb, {
+        windowMs: config.recoverWindowMs,
+        promptText: config.promptText,
+        limit: Math.max(1, Number(config.resumeSessionsLimit) || 10),
+      });
+      for (const item of sweep) {
+        if (isLimitHandled(state, item.limitRowId)) continue;
+        if (enqueueLimit(item.event)) {
+          logger.warn(
+            `Восстановление: лимит в "${item.title}" поставлен в очередь.`,
+          );
+        }
+      }
+    } catch (error) {
+      logger.warn(`Восстановление сессий: ${error.message}`);
+    }
+  }
+
+  logger.info(
+    `Наблюдаю за OpenCode (все сессии параллельно, опрос каждые ` +
+      `${Math.max(1, Math.round(Number(config.pollIntervalMs) / 1000))} с)...`,
+  );
+  writeWatching();
+
+  while (!shouldStop(config)) {
+    try {
+      const rows = ocDb.getMessagesAfter(state.lastSeenRowId, 1000);
+      let changed = false;
+      let queued = 0;
+
+      for (const raw of rows) {
+        const message = parseMessageRow(raw);
+        state.lastSeenRowId = Math.max(
+          Number(state.lastSeenRowId) || 0,
+          Number(message.rowid) || 0,
+        );
+        changed = true;
+
+        if (!knownSessions.has(message.session_id)) {
+          knownSessions.add(message.session_id);
+          const info = ocDb.getSessionInfo(message.session_id);
+          const fresh = info && Number(info.time_created) >= watchStartedAt;
+          logger.info(
+            fresh
+              ? `Новая сессия: "${info.title || message.session_id}".`
+              : `Заметил сессию: "${info?.title || message.session_id}".`,
+          );
+        }
+
+        if (!isFreeLimitMessage(message)) continue;
+        if (isLimitHandled(state, message.rowid)) continue;
+
+        if (Number(message.time_created) < staleBefore) {
+          logger.info(
+            `Пропускаю старый лимит от ${formatTime(Number(message.time_created))} (сессия ${message.session_id}).`,
+          );
+          markLimitHandled(state, message.rowid);
+          continue;
+        }
+
+        if (isLimitResolved(ocDb, message)) {
+          logger.info(
+            `Лимит от ${formatTime(Number(message.time_created))} уже обойдён — пропускаю.`,
+          );
+          markLimitHandled(state, message.rowid);
+          continue;
+        }
+
+        if (enqueueLimit(message)) {
+          queued++;
+          logger.warn(
+            `Лимит free-моделей в "${ocDb.getSessionTitle(message.session_id) || message.session_id}" поставлен в очередь.`,
+          );
+        }
+      }
+
+      if (changed) writeStateSoon(true);
+      if (queued || (pending.size && !queueBusy)) void processQueue();
+
+      const now = Date.now();
+
+      if (
+        config.nudgeIdleSessions !== false &&
+        !nudgeBusy &&
+        !queueBusy &&
+        active.size === 0 &&
+        pending.size === 0 &&
+        now - lastNudge > config.nudgeIntervalMs
+      ) {
+        lastNudge = now;
+        nudgeBusy = true;
+        // Do not block the 2-second scan while prompts are being sent: the
+        // next limit may arrive in another session at any moment.
+        nudgeIdleSessions({
+          config,
+          logger,
+          oc,
+          ocDb,
+          state,
+          shouldSkip: () => queueBusy || pending.size > 0 || active.size > 0,
+        })
+          .then((nudged) => {
+            const ok = nudged.filter((item) => item.ok);
+            if (
+              ok.length &&
+              !queueBusy &&
+              pending.size === 0 &&
+              active.size === 0
+            ) {
+              writeWatching({ nudged: ok.map((item) => item.title) });
+            }
+          })
+          .catch((error) => {
+            logger.warn(`Подталкивание сессий: ${error.message}`);
+          })
+          .finally(() => {
+            nudgeBusy = false;
+          });
+      }
+
+      if (now - lastHeartbeat > 300_000) {
+        lastHeartbeat = now;
+        logger.info(
+          `Наблюдаю... (позиция ${state.lastSeenRowId}, сессий ${knownSessions.size}, ` +
+            `в очереди ${pending.size}, в работе ${active.size})`,
+        );
+      }
+
+      if (
+        now - lastStatusAt > (Number(config.statusIntervalMs) || 10_000) &&
+        !queueBusy &&
+        active.size === 0
+      ) {
+        lastStatusAt = now;
+        writeWatching();
+      }
+    } catch (error) {
+      logger.fail(`Наблюдение: ${error.message}`);
+      writeStatus(config, { state: "watch-error", error: error.message, at: Date.now() });
+      await sleep(5000);
+    }
+
+    await sleep(config.pollIntervalMs);
+  }
+
+  if (queuePromise) {
+    try {
+      await queuePromise;
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function runCheck({ config, logger }) {
+  let failures = 0;
+  const mark = (ok, label, detail = "") => {
+    if (ok) logger.info(`[OK]   ${label}${detail ? ` — ${detail}` : ""}`);
+    else {
+      failures++;
+      logger.error(`[!]    ${label}${detail ? ` — ${detail}` : ""}`);
+    }
+  };
+
+  logger.info(`WARP AutoContinue v${VERSION}`);
+  logger.info(`Node ${process.version}, каталог ${BOT_DIR}`);
+
+  const curl = await runProcess("curl.exe", ["--version"], { timeoutMs: 10_000 });
+  mark(
+    curl.ok && /UnixSockets/i.test(curl.stdout),
+    "curl с поддержкой UnixSockets",
+    curl.ok ? curl.stdout.split(/\r?\n/)[0] : "curl.exe не найден",
+  );
+
+  mark(fs.existsSync(config.warpScript), "warp-tunnel.mjs", config.warpScript);
+  mark(fs.existsSync(config.warpCmd), "warp-tunnel.cmd (для ручного запуска)", config.warpCmd);
+
+  try {
+    const db = new OpenCodeDb(config.opencodeDb, logger);
+    const max = db.getMaxRowId();
+    const latest = parseMessageRow(db.getLatestLimit());
+    mark(true, "база OpenCode", `${max} сообщений`);
+    if (latest) {
+      logger.info(
+        `       последний лимит: ${formatTime(latest.time_created)}, сессия ${latest.session_id}`,
+      );
+    } else {
+      logger.info("       лимитов в базе пока нет");
+    }
+  } catch (error) {
+    mark(false, "база OpenCode", error.message);
+  }
+
+  const oc = new OpenCode(config, logger);
+  try {
+    const alive = await oc.isAlive();
+    mark(alive, "OpenCode API", oc.exe);
+    if (alive) {
+      const sessions = await oc.listSessions();
+      const active = await oc.getActiveSessions();
+      logger.info(
+        `       сессий: ${sessions.length}, активных: ${Object.keys(active).length}${
+          Object.keys(active).length ? ` (${Object.keys(active).join(", ")})` : ""
+        }`,
+      );
+    }
+  } catch (error) {
+    mark(false, "OpenCode API", error.message);
+  }
+
+  const wg = new WgTunnel(config, logger);
+  const wgCheck = await wg.check();
+  mark(wgCheck.ok, "демон WG Tunnel", wgCheck.errors.join("; "));
+  if (wgCheck.status) {
+    const active = wgCheck.status.activeTunnels || [];
+    logger.info(
+      `       активных туннелей: ${active.length}${
+        active.length
+          ? ` (${active.map((t) => `${t.id}:${t.name}:${t.state}`).join(", ")})`
+          : ""
+      }`,
+    );
+  }
+  if (wgCheck.tunnelCount != null) logger.info(`       туннелей в базе WG Tunnel: ${wgCheck.tunnelCount}`);
+
+  const warpClient = new WarpClient(config, logger);
+  const warpCli = await warpClient.resolveCli();
+  if (warpCli) {
+    logger.info(`       Cloudflare WARP CLI: ${warpCli}`);
+    try {
+      const connected = await warpClient.isConnected();
+      logger.info(
+        connected
+          ? "       Cloudflare WARP подключён — IP-only сначала пойдёт через него."
+          : "       Cloudflare WARP не подключён — IP-only пойдёт через WG Tunnel.",
+      );
+    } catch {
+      // ignore
+    }
+  } else {
+    logger.info("       Cloudflare WARP CLI не найден — IP-only пойдёт через WG Tunnel.");
+  }
+
+  if (failures === 0) logger.info("Всё готово.");
+  else logger.error(`Проверка завершена с ошибками: ${failures}`);
+  return failures === 0 ? 0 : 1;
+}
+
+function runStatus({ config, logger }) {
+  const status = readJson(config.statusFile, null);
+  if (status) {
+    logger.info("status.json:");
+    console.log(JSON.stringify(status, null, 2));
+  } else {
+    logger.warn("status.json ещё не создан — бот ни разу не запускался.");
+  }
+
+  const lockFile = path.join(BOT_DIR, "bot.lock");
+  if (fs.existsSync(lockFile)) {
+    const pid = Number(fs.readFileSync(lockFile, "utf8").trim());
+    logger.info(`lock: PID ${pid}${isProcessAlive(pid) ? " (работает)" : " (не отвечает)"}`);
+  } else {
+    logger.info("lock: бот не запущен");
+  }
+
+  try {
+    const lines = fs.readFileSync(config.logFile, "utf8").trimEnd().split(/\r?\n/);
+    logger.info("последние строки bot.log:");
+    console.log(lines.slice(-12).join("\n"));
+  } catch {
+    logger.info("bot.log пока пуст.");
+  }
+
+  try {
+    const learning = new Learning(config.learningFile, config, logger);
+    const summary = learning.summary();
+    const used = summary.profiles.filter((profile) => profile.attempts > 0);
+    if (used.length) {
+      logger.info(
+        `профили (успех/попытки): ${used
+          .map(
+            (profile) =>
+              `${profile.key} ${profile.successes}/${profile.attempts}` +
+              (profile.establishing ? ` (зависаний ${profile.establishing})` : ""),
+          )
+          .join(", ")}. Лучший: ${summary.best ?? "пока нет"}`,
+      );
+    } else {
+      logger.info("профили: статистика пока не накоплена");
+    }
+
+    const usedEndpoints = summary.endpoints.filter((item) => item.attempts > 0);
+    if (usedEndpoints.length) {
+      logger.info(
+        `endpoint-пути (успех/попытки): ${usedEndpoints
+          .map((item) => `${item.key} ${item.successes}/${item.attempts}`)
+          .join(", ")}. Лучший: ${summary.bestEndpoint ?? "пока нет"}`,
+      );
+    } else {
+      logger.info("endpoint-пути: статистика пока не накоплена");
+    }
+
+    const usedVariants = summary.variants.filter((item) => item.attempts > 0);
+    if (usedVariants.length) {
+      logger.info(
+        `I1-варианты (успех/попытки): ${usedVariants
+          .map((item) => `v${item.key} ${item.successes}/${item.attempts}`)
+          .join(", ")}. Лучший: ${summary.bestVariant ?? "пока нет"}`,
+      );
+    }
+
+    const usedAwgs = summary.awgs.filter((item) => item.attempts > 0);
+    if (usedAwgs.length) {
+      logger.info(
+        `AmneziaWG (успех/попытки): ${usedAwgs
+          .map((item) => `${item.key} ${item.successes}/${item.attempts}`)
+          .join(", ")}. Лучший: ${summary.bestAwg ?? "пока нет"}`,
+      );
+    }
+
+    if (summary.bestCombo) {
+      logger.info(
+        `Лучшая комбинация: ${formatCombo(summary.bestCombo)} ` +
+          `(${summary.bestCombo.successes}/${summary.bestCombo.attempts}).`,
+      );
+    }
+    logger.info(`Порядок изменений: ${summary.order}.`);
+  } catch {
+    // ignore
+  }
+}
+
+function runStop({ config, logger }) {
+  fs.writeFileSync(config.stopFlag, new Date().toISOString(), "utf8");
+  logger.info("Сигнал остановки отправлен. Бот завершится в течение нескольких секунд.");
+  logger.info("Если не завершился — используй stop-hidden.vbs (принудительно).");
+}
+
+async function runTestPrompt({ config, logger, oc, opts }) {
+  let sessionId = opts.testPrompt;
+  if (sessionId === "active") {
+    const active = await oc.getActiveSessions();
+    sessionId = Object.keys(active)[0];
+  }
+  if (!sessionId) throw new Error("не нашёл активную сессию");
+
+  const session = await oc.getSession(sessionId);
+  logger.info(`Сессия: ${session?.title || sessionId}`);
+  await oc.prompt(sessionId, config.promptText);
+  logger.ok(`Отправлено "${config.promptText}" в ${sessionId}`);
+}
+
+async function main() {
+  let opts;
+  try {
+    opts = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    printHelp();
+    process.exitCode = 1;
+    return;
+  }
+
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  const config = loadConfig();
+  const logger = new Logger({
+    file: config.logFile,
+    level: opts.verbose ? "debug" : config.logLevel,
+    console: opts.console || opts.check || opts.status || opts.stop || opts.stopVpn || opts.prune || config.logToConsole,
+  });
+
+  if (opts.check) {
+    process.exitCode = await runCheck({ config, logger });
+    return;
+  }
+  if (opts.status) {
+    runStatus({ config, logger });
+    return;
+  }
+  if (opts.stop) {
+    runStop({ config, logger });
+    return;
+  }
+  if (opts.stopVpn) {
+    const wg = new WgTunnel(config, logger);
+    const result = await wg.stopAllTunnels();
+    if (result.stopped > 0) {
+      logger.ok(`VPN выключен: остановлено туннелей ${result.stopped}.`);
+      for (const tunnel of result.tunnels) {
+        logger.info(`  - ${tunnel.id} (${tunnel.name})`);
+      }
+    } else {
+      logger.info("VPN уже выключен: активных туннелей нет.");
+    }
+
+    // The bot can also use the official Cloudflare WARP client for IP-only
+    // rotation. "Выключить VPN" should disconnect it too.
+    const warpClient = new WarpClient(config, logger);
+    if (await warpClient.available()) {
+      try {
+        if (await warpClient.isConnected()) {
+          await warpClient.disconnect();
+          logger.ok("Cloudflare WARP отключён.");
+        }
+      } catch (error) {
+        logger.warn(`Не удалось отключить Cloudflare WARP: ${error.message}`);
+      }
+    }
+    return;
+  }
+
+  try {
+    fs.rmSync(config.stopFlag, { force: true });
+  } catch {
+    // ignore
+  }
+
+  const lockFile = acquireLock(config, logger);
+  process.on("exit", () => releaseLock(lockFile));
+
+  const onSignal = () => {
+    stopping = true;
+    logger.warn("Получен сигнал остановки...");
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  const ocDb = new OpenCodeDb(config.opencodeDb, logger);
+  const oc = new OpenCode(config, logger);
+  const wg = new WgTunnel(config, logger);
+  const warp = new WarpGenerator(config, logger);
+  const warpClient = new WarpClient(config, logger);
+  const learning = new Learning(config.learningFile, config, logger);
+  activeLearning = learning;
+
+  logger.info(`WARP AutoContinue v${VERSION} запущен (PID ${process.pid})`);
+  writeStatus(config, { state: "starting", pid: process.pid, at: Date.now() });
+
+  const memory = learning.summary();
+  const known = memory.profiles.filter((profile) => profile.attempts > 0);
+  if (known.length) {
+    logger.info(
+      `Память профилей: ${known
+        .map(
+          (profile) =>
+            `${profile.key} ${profile.successes}/${profile.attempts}` +
+            (profile.establishing ? ` (зависаний ${profile.establishing})` : ""),
+        )
+        .join(", ")}. Лучший: ${memory.best ?? "?"}`,
+    );
+  } else {
+    logger.info("Память профилей пока пуста — начну собирать статистику.");
+  }
+  const knownEndpoints = memory.endpoints.filter((item) => item.attempts > 0);
+  if (knownEndpoints.length) {
+    logger.info(
+      `Память endpoint-путей: ${knownEndpoints
+        .map((item) => `${item.key} ${item.successes}/${item.attempts}`)
+        .join(", ")}. Лучший: ${memory.bestEndpoint ?? "?"}`,
+    );
+  }
+  if (memory.bestCombo) {
+    logger.info(
+      `Лучшая комбинация: ${formatCombo(memory.bestCombo)} ` +
+        `(${memory.bestCombo.successes}/${memory.bestCombo.attempts}).`,
+    );
+  }
+  logger.info(`Порядок изменений: ${memory.order}.`);
+
+  let tray = null;
+
+  try {
+    if (opts.prune) {
+      const status = await wg.getStatus();
+      const activeId = status.activeTunnels?.[0]?.id ?? null;
+      const result = await wg.pruneTunnels({
+        keep: config.keepTunnels,
+        activeId,
+      });
+      logger.info(
+        `Удалено старых конфигов: ${result.deleted}. Осталось: ${result.kept}${
+          activeId ? ` (активный ${activeId})` : ""
+        }.`,
+      );
+      if (result.names.length) logger.info(`Оставлены: ${result.names.join(", ")}`);
+      if (config.pruneConfigFiles) {
+        const files = warp.pruneConfigs(result.names, config.keepTunnels);
+        logger.info(`Удалено старых .conf: ${files.deleted}. Осталось: ${files.kept}.`);
+      }
+      return;
+    }
+
+    if (opts.testPrompt) {
+      await runTestPrompt({ config, logger, oc, opts });
+      return;
+    }
+
+    if (opts.recoverNow) {
+      const latest = parseMessageRow(ocDb.getLatestLimit());
+      if (!latest) {
+        logger.warn("Лимитов в базе не найдено.");
+        return;
+      }
+      logger.info(
+        `Последний лимит: ${formatTime(latest.time_created)}, сессия ${latest.session_id}`,
+      );
+      const state = readState(config);
+      state.lastSeenRowId = Number(latest.rowid) || ocDb.getMaxRowId();
+      writeState(config, state);
+      await handleLimit({
+        event: latest,
+        config,
+        logger,
+        oc,
+        ocDb,
+        wg,
+        warp,
+        warpClient,
+        learning,
+      });
+      const after = readState(config);
+      after.lastSeenRowId = Math.max(Number(after.lastSeenRowId) || 0, ocDb.getMaxRowId());
+      writeState(config, after);
+      return;
+    }
+
+    if (opts.simulateLimit) {
+      let sessionId = opts.session;
+      if (!sessionId) {
+        const active = await oc.getActiveSessions();
+        sessionId = Object.keys(active)[0];
+      }
+      if (!sessionId) {
+        const latest = parseMessageRow(ocDb.getLatestLimit());
+        sessionId = latest?.session_id;
+      }
+      if (!sessionId) throw new Error("не нашёл сессию для симуляции");
+
+      const latest = parseMessageRow(ocDb.getLatestLimit());
+      const event = {
+        rowid: latest?.rowid ?? 0,
+        session_id: sessionId,
+        time_created: Date.now(),
+        data: { error: { type: "provider.free-limit", retryAfterMs: 0 } },
+      };
+      logger.warn(
+        `Симуляция лимита: сессия ${sessionId}. Это переключит WARP и отправит "${config.promptText}".`,
+      );
+      await handleLimit({
+        event,
+        config,
+        logger,
+        oc,
+        ocDb,
+        wg,
+        warp,
+        warpClient,
+        learning,
+      });
+      return;
+    }
+
+    if (config.showTray) {
+      tray = new Tray(config, logger);
+      await tray.start();
+    }
+
+    await watch({ config, logger, oc, ocDb, wg, warp, warpClient, learning });
+  } finally {
+    if (tray) await tray.stop();
+    logger.info("Бот остановлен.");
+    writeStatus(config, { state: "stopped", pid: process.pid, at: Date.now() });
+  }
+}
+
+main().catch((error) => {
+  console.error(error?.stack || error?.message || String(error));
+  process.exitCode = 1;
+});

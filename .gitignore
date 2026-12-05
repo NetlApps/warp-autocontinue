@@ -1,0 +1,29 @@
+# Machine-specific state and secrets
+config.json
+install.json
+node-path.txt
+state.json
+status.json
+learning.json
+last-warp.json
+bot.log
+bot.lock
+stop.flag
+tray.pid
+start-error.log
+update.log
+
+# Runtime downloads and build output
+updates/
+dist/
+*.old
+
+# Bundled WARP generator: keep code, ignore user tunnels and history
+warp-tunnel/configs/
+warp-tunnel/warp-history.json
+warp-tunnel/warpset.log
+warp-tunnel/tmp/
+
+# Compiled application
+WARP AutoContinue.exe
+app/*.exe

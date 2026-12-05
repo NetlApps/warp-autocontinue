@@ -1,0 +1,206 @@
+﻿$ErrorActionPreference = "Stop"
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true)]
+public static extern bool DestroyIcon(IntPtr hIcon);
+'@
+
+$script:scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:statusFile = Join-Path $script:scriptDir "status.json"
+$script:lockFile = Join-Path $script:scriptDir "bot.lock"
+$script:logFile = Join-Path $script:scriptDir "bot.log"
+$script:stopFlag = Join-Path $script:scriptDir "stop.flag"
+$script:pidFile = Join-Path $script:scriptDir "tray.pid"
+
+function New-BotIcon {
+  $size = 32
+  $bmp = New-Object System.Drawing.Bitmap -ArgumentList $size, $size
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+  $g.Clear([System.Drawing.Color]::Transparent)
+
+  $red = New-Object System.Drawing.SolidBrush -ArgumentList ([System.Drawing.Color]::FromArgb(255, 220, 38, 38))
+  $dark = New-Object System.Drawing.Pen -ArgumentList ([System.Drawing.Color]::FromArgb(255, 127, 29, 29)), 2
+  $white = New-Object System.Drawing.SolidBrush -ArgumentList ([System.Drawing.Color]::White)
+  $font = New-Object System.Drawing.Font -ArgumentList "Segoe UI", 16, ([System.Drawing.FontStyle]::Bold), ([System.Drawing.GraphicsUnit]::Pixel)
+  $format = New-Object System.Drawing.StringFormat
+  $format.Alignment = [System.Drawing.StringAlignment]::Center
+  $format.LineAlignment = [System.Drawing.StringAlignment]::Center
+
+  try {
+    $g.FillEllipse($red, 1, 1, 29, 29)
+    $g.DrawEllipse($dark, 1, 1, 29, 29)
+    $rect = New-Object System.Drawing.RectangleF -ArgumentList 0, 0, 32, 32
+    $g.DrawString("W", $font, $white, $rect, $format)
+    $script:hIcon = $bmp.GetHicon()
+    return [System.Drawing.Icon]::FromHandle($script:hIcon)
+  } finally {
+    $g.Dispose()
+    $bmp.Dispose()
+    $red.Dispose()
+    $dark.Dispose()
+    $white.Dispose()
+    $font.Dispose()
+    $format.Dispose()
+  }
+}
+
+$script:hIcon = [IntPtr]::Zero
+$script:icon = New-BotIcon
+if ($null -eq $script:icon) {
+  $script:icon = [System.Drawing.SystemIcons]::Application
+}
+
+$script:notify = New-Object System.Windows.Forms.NotifyIcon
+$script:notify.Icon = $script:icon
+$script:notify.Text = "WARP AutoContinue: запуск..."
+$script:notify.Visible = $true
+Set-Content -Path $script:pidFile -Value $PID -Encoding ASCII
+
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$statusItem = $menu.Items.Add("WARP AutoContinue")
+$statusItem.Enabled = $false
+[void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$logItem = $menu.Items.Add("Открыть лог")
+$statsItem = $menu.Items.Add("Статистика профилей")
+$folderItem = $menu.Items.Add("Открыть папку")
+[void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$stopItem = $menu.Items.Add("Остановить бота")
+
+$logItem.add_Click({
+  if (Test-Path $script:logFile) {
+    Start-Process -FilePath "notepad.exe" -ArgumentList $script:logFile
+  } else {
+    [System.Windows.Forms.MessageBox]::Show("Лог пока пуст.", "WARP AutoContinue") | Out-Null
+  }
+})
+$statsItem.add_Click({
+  $file = Join-Path $script:scriptDir "learning.json"
+  if (Test-Path $file) {
+    Start-Process -FilePath "notepad.exe" -ArgumentList $file
+  } else {
+    [System.Windows.Forms.MessageBox]::Show("Статистика пока не накоплена.", "WARP AutoContinue") | Out-Null
+  }
+})
+$folderItem.add_Click({
+  Start-Process -FilePath "explorer.exe" -ArgumentList $script:scriptDir
+})
+$stopItem.add_Click({
+  try {
+    Set-Content -Path $script:stopFlag -Value (Get-Date).ToString("o") -Encoding UTF8
+  } catch { }
+  $script:notify.Text = "WARP AutoContinue: остановка..."
+})
+$script:notify.ContextMenuStrip = $menu
+$script:notify.add_MouseDoubleClick({
+  if (Test-Path $script:logFile) {
+    Start-Process -FilePath "notepad.exe" -ArgumentList $script:logFile
+  }
+})
+
+function Exit-Tray {
+  try {
+    $script:timer.Stop()
+  } catch { }
+  try {
+    $script:notify.Visible = $false
+    $script:notify.Dispose()
+  } catch { }
+  Remove-Item $script:pidFile -Force -ErrorAction SilentlyContinue
+  [System.Windows.Forms.Application]::Exit()
+}
+
+$script:timer = New-Object System.Windows.Forms.Timer
+$script:timer.Interval = 2000
+$script:timer.add_Tick({
+  if (-not (Test-Path $script:lockFile)) {
+    Exit-Tray
+    return
+  }
+
+  $pidText = ""
+  try {
+    $pidText = (Get-Content $script:lockFile -Raw -ErrorAction Stop).Trim()
+  } catch { }
+
+  $alive = $false
+  if ($pidText -match '^\d+$') {
+    $alive = $null -ne (Get-Process -Id ([int]$pidText) -ErrorAction SilentlyContinue)
+  }
+  if (-not $alive) {
+    Exit-Tray
+    return
+  }
+
+  $state = "watching"
+  $attempt = 0
+  $dns = ""
+  $endpoint = ""
+  $best = ""
+  $mode = ""
+  $provider = ""
+  $ip = ""
+  $sessionsCount = 0
+  $pendingCount = 0
+  try {
+    $s = Get-Content $script:statusFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+    if ($s.state) { $state = [string]$s.state }
+    if ($s.attempt) { $attempt = [int]$s.attempt }
+    if ($s.dns) { $dns = [string]$s.dns }
+    if ($s.endpoint) { $endpoint = [string]$s.endpoint }
+    if ($s.bestDns) { $best = [string]$s.bestDns }
+    if ($s.mode) { $mode = [string]$s.mode }
+    if ($s.provider) { $provider = [string]$s.provider }
+    if ($s.ip) { $ip = [string]$s.ip }
+    if ($null -ne $s.sessionsCount) { $sessionsCount = [int]$s.sessionsCount }
+    elseif ($s.sessions) { $sessionsCount = @($s.sessions).Count }
+    if ($null -ne $s.pending) { $pendingCount = [int]$s.pending }
+  } catch { }
+
+  $profile = (@($dns, $endpoint) | Where-Object { $_ }) -join " · "
+  if ($profile) { $profile = " · $profile" }
+  $bestLabel = if ($best) { " · лучший $best" } else { "" }
+  $ipLabel = if ($ip) { " · IP $ip" } else { "" }
+  $via = if ($provider -eq "warp-cli") { "Cloudflare WARP" } else { "WG Tunnel" }
+
+  $text = switch ($state) {
+    "starting"    { "WARP AutoContinue: запуск..." }
+    "watching"    {
+      $queueLabel = if ($pendingCount -gt 0) { " · очередь $pendingCount" } else { "" }
+      if ($mode -eq "ip-only") { "WARP AutoContinue: наблюдает · сессий $sessionsCount$queueLabel · IP сменён$bestLabel" }
+      else { "WARP AutoContinue: наблюдает · сессий $sessionsCount$queueLabel$bestLabel" }
+    }
+    "limit"       { "WARP AutoContinue: лимит, готовлюсь" }
+    "rotating"    {
+      if ($mode -eq "ip-only") { "WARP AutoContinue: меняет IP · $via$ipLabel (попытка $attempt)" }
+      else { "WARP AutoContinue: WARP$profile (попытка $attempt)" }
+    }
+    "limit-again" { "WARP AutoContinue: снова лимит$profile (попытка $attempt)" }
+    "error"       { "WARP AutoContinue: ошибка$profile, повторяю" }
+    "watch-error" { "WARP AutoContinue: ошибка наблюдения" }
+    "stopped"     { "WARP AutoContinue: остановлен" }
+    default       { "WARP AutoContinue: $state" }
+  }
+
+  if ($text.Length -gt 63) {
+    $text = $text.Substring(0, 63)
+  }
+  $script:notify.Text = $text
+})
+$script:timer.Start()
+
+[System.Windows.Forms.Application]::Run()
+
+try {
+  $script:notify.Visible = $false
+  $script:notify.Dispose()
+} catch { }
+try {
+  if ($script:hIcon -ne [IntPtr]::Zero) {
+    [Win32.NativeMethods]::DestroyIcon($script:hIcon) | Out-Null
+    $script:hIcon = [IntPtr]::Zero
+  }
+} catch { }
+Remove-Item $script:pidFile -Force -ErrorAction SilentlyContinue
