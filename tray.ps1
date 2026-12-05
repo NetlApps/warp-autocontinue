@@ -13,6 +13,37 @@ $script:lockFile = Join-Path $script:scriptDir "bot.lock"
 $script:logFile = Join-Path $script:scriptDir "bot.log"
 $script:stopFlag = Join-Path $script:scriptDir "stop.flag"
 $script:pidFile = Join-Path $script:scriptDir "tray.pid"
+$script:botScript = Join-Path $script:scriptDir "bot.mjs"
+$script:version = "1.1.0"
+try {
+  $script:version = (Get-Content (Join-Path $script:scriptDir "version.json") -Raw -Encoding UTF8 | ConvertFrom-Json).version
+} catch { }
+
+function Find-Node {
+  $candidates = @()
+  $candidates += (Join-Path $script:scriptDir "runtime\node\node.exe")
+  $nodePathFile = Join-Path $script:scriptDir "node-path.txt"
+  if (Test-Path $nodePathFile) {
+    $candidates += (Get-Content $nodePathFile -Raw -ErrorAction SilentlyContinue).Trim()
+  }
+  try {
+    $candidates += (Get-ItemProperty -Path "HKCU:\Software\WARPAutoContinue" -ErrorAction Stop).NodePath
+  } catch { }
+  if ($env:ProgramFiles) {
+    $candidates += (Join-Path $env:ProgramFiles "nodejs\node.exe")
+  }
+  if (${env:ProgramFiles(x86)}) {
+    $candidates += (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe")
+  }
+  foreach ($candidate in $candidates) {
+    if ($candidate -and (Test-Path $candidate)) { return $candidate }
+  }
+  $command = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($command) { return $command.Source }
+  return "node.exe"
+}
+
+$script:nodeExe = Find-Node
 
 function New-BotIcon {
   $size = 32
@@ -60,13 +91,14 @@ $script:notify.Visible = $true
 Set-Content -Path $script:pidFile -Value $PID -Encoding ASCII
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$statusItem = $menu.Items.Add("WARP AutoContinue")
+$statusItem = $menu.Items.Add("WARP AutoContinue v$($script:version)")
 $statusItem.Enabled = $false
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $logItem = $menu.Items.Add("Открыть лог")
 $statsItem = $menu.Items.Add("Статистика профилей")
 $folderItem = $menu.Items.Add("Открыть папку")
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$updateItem = $menu.Items.Add("Проверить обновления")
 $stopItem = $menu.Items.Add("Остановить бота")
 
 $logItem.add_Click({
@@ -86,6 +118,53 @@ $statsItem.add_Click({
 })
 $folderItem.add_Click({
   Start-Process -FilePath "explorer.exe" -ArgumentList $script:scriptDir
+})
+$updateItem.add_Click({
+  try {
+    $output = & $script:nodeExe $script:botScript --update-check --json 2>&1 | Out-String
+    $result = $output | ConvertFrom-Json
+    if (-not $result.ok) {
+      [System.Windows.Forms.MessageBox]::Show(
+        "Не удалось проверить обновления:`n$($result.error)",
+        "WARP AutoContinue",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
+      ) | Out-Null
+      return
+    }
+    if (-not $result.available) {
+      [System.Windows.Forms.MessageBox]::Show(
+        "У вас последняя версия: $($result.current).",
+        "WARP AutoContinue",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information
+      ) | Out-Null
+      return
+    }
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+      "Доступна версия $($result.latest) (у вас $($result.current)).`n`nУстановить сейчас? Бот будет перезапущен.",
+      "WARP AutoContinue",
+      [System.Windows.Forms.MessageBoxButtons]::YesNo,
+      [System.Windows.Forms.MessageBoxIcon]::Question
+    )
+    if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+      $arguments = @("`"$($script:botScript)`"", "--update")
+      Start-Process -FilePath $script:nodeExe -ArgumentList $arguments -WorkingDirectory $script:scriptDir -WindowStyle Hidden
+      [System.Windows.Forms.MessageBox]::Show(
+        "Обновление запущено. Бот перезапустится автоматически.",
+        "WARP AutoContinue",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information
+      ) | Out-Null
+    }
+  } catch {
+    [System.Windows.Forms.MessageBox]::Show(
+      "Ошибка проверки обновлений:`n$($_.Exception.Message)",
+      "WARP AutoContinue",
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+  }
 })
 $stopItem.add_Click({
   try {

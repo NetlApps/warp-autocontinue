@@ -27,3 +27,6 @@ warp-tunnel/tmp/
 # Compiled application
 WARP AutoContinue.exe
 app/*.exe
+bot.log.*
+app/*.pdb
+*.zip

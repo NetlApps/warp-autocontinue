@@ -1,0 +1,62 @@
+{
+  "dns": {
+    "allowed": [
+      "cf",
+      "google",
+      "malw",
+      "bezmezhau",
+      "geohide",
+      "geodema"
+    ]
+  },
+  "awg": {
+    "allowed": [
+      "2",
+      "3",
+      "3.1"
+    ]
+  },
+  "variant": {
+    "allowed": [
+      1,
+      2,
+      3
+    ]
+  },
+  "ipv6": true,
+  "mtu": 1280,
+  "keepalive": {
+    "mode": "random",
+    "min": 15,
+    "max": 25,
+    "offChance": 0
+  },
+  "endpoint": {
+    "mode": "random"
+  },
+  "awg3": {
+    "cpa": {
+      "mode": "random"
+    },
+    "rkat": {
+      "mode": "random"
+    },
+    "rt": {
+      "mode": "random"
+    },
+    "rat": {
+      "mode": "random"
+    },
+    "kt": {
+      "mode": "random"
+    },
+    "mha": {
+      "mode": "random"
+    }
+  },
+  "flags31": {
+    "randomTrailers": "random",
+    "disableCookies": "random"
+  },
+  "name": ""
+}

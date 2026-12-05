@@ -2,7 +2,11 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { BOT_DIR, loadConfig } from "./lib/config.mjs";
+import {
+  BOT_DIR,
+  detectEnvironment,
+  loadConfig,
+} from "./lib/config.mjs";
 import { Logger } from "./lib/log.mjs";
 import {
   formatDuration,
@@ -33,10 +37,27 @@ import {
   findPromptRowIdAfter,
   isLimitResolved,
 } from "./lib/sessions.mjs";
+import { VERSION } from "./lib/version.mjs";
+import {
+  checkForUpdate,
+  formatCheckResult,
+  spawnApplyScript,
+  stageUpdate,
+  updateCheckCommand,
+  updateCommand,
+} from "./lib/update.mjs";
 
-const VERSION = "1.0.0";
 let stopping = false;
 let activeLearning = null;
+const silentLogger = {
+  debug() {},
+  info() {},
+  warn() {},
+  error() {},
+  step() {},
+  ok() {},
+  fail() {},
+};
 
 function printHelp() {
   console.log(`WARP AutoContinue v${VERSION}
@@ -58,10 +79,16 @@ function printHelp() {
   node bot.mjs --prune             удалить старые конфиги WG Tunnel
   node bot.mjs --test-prompt <id|active>
                                    отправить "продолжай" в сессию
+  node bot.mjs --detect-json       показать найденные пути (для установщика)
+  node bot.mjs --update-check      проверить обновления на GitHub
+  node bot.mjs --update            скачать и установить обновление
 
 Опции:
   --session <id>     сессия для --simulate-limit
   --verbose          подробный лог
+  --json             машиночитаемый вывод для --update-check/--update
+  --wait-pid <pid>   дождаться завершения процесса перед заменой файлов
+  --restart-app      снова открыть окно WARP AutoContinue после обновления
   -h, --help         эта справка
 `);
 }
@@ -80,6 +107,12 @@ function parseArgs(argv) {
     status: false,
     stop: false,
     stopVpn: false,
+    detectJson: false,
+    updateCheck: false,
+    update: false,
+    json: false,
+    waitPid: 0,
+    restartApp: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -129,6 +162,29 @@ function parseArgs(argv) {
       case "--stop-vpn":
         opts.stopVpn = true;
         break;
+      case "--detect-json":
+        opts.detectJson = true;
+        break;
+      case "--update-check":
+        opts.updateCheck = true;
+        break;
+      case "--update":
+        opts.update = true;
+        break;
+      case "--json":
+        opts.json = true;
+        break;
+      case "--restart-app":
+        opts.restartApp = true;
+        break;
+      case "--wait-pid": {
+        const value = Number(argv[++i]);
+        if (!Number.isFinite(value) || value <= 0) {
+          throw new Error("--wait-pid требует PID");
+        }
+        opts.waitPid = value;
+        break;
+      }
       default:
         throw new Error(`неизвестный аргумент: ${arg}`);
     }
@@ -1352,6 +1408,27 @@ async function handleLimit({
   return false;
 }
 
+async function maybeAutoUpdate({ config, logger, writeStatus }) {
+  const result = await checkForUpdate(config, logger);
+  if (!result.available || !result.release?.zipAsset) return false;
+
+  logger.warn(`Доступно обновление ${result.current} → ${result.latest}.`);
+  writeStatus(config, {
+    state: "updating",
+    update: {
+      from: result.current,
+      to: result.latest,
+      url: result.release.htmlUrl || "",
+      at: Date.now(),
+    },
+    at: Date.now(),
+  });
+
+  const staged = await stageUpdate(config, result.release, logger);
+  await spawnApplyScript(config, staged, { logger });
+  return true;
+}
+
 function recentSessionSummary(ocDb, limit = 12) {
   try {
     return ocDb.getRecentSessions(limit).map((info) => {
@@ -1412,6 +1489,10 @@ async function watch({ config, logger, oc, ocDb, wg, warp, warpClient, learning 
   let lastHeartbeat = 0;
   let lastStatusAt = 0;
   let lastStateWrite = 0;
+  let updateBusy = false;
+  const updateInterval = Math.max(60_000, Number(config.updateCheckIntervalMs) || 0);
+  const updateDelay = Math.max(10_000, Number(config.updateAutoCheckDelayMs) || 90_000);
+  let lastUpdateCheckAt = Date.now() - updateInterval + Math.min(updateDelay, updateInterval);
 
   const writeStateSoon = (force = false) => {
     const now = Date.now();
@@ -1424,6 +1505,7 @@ async function watch({ config, logger, oc, ocDb, wg, warp, warpClient, learning 
     const sessionsNow = recentSessionSummary(ocDb);
     writeStatus(config, {
       state: "watching",
+      version: VERSION,
       position: state.lastSeenRowId,
       sessions: sessionsNow,
       sessionsCount: knownSessions.size,
@@ -1716,10 +1798,37 @@ async function watch({ config, logger, oc, ocDb, wg, warp, warpClient, learning 
       if (
         now - lastStatusAt > (Number(config.statusIntervalMs) || 10_000) &&
         !queueBusy &&
+        !updateBusy &&
         active.size === 0
       ) {
         lastStatusAt = now;
         writeWatching();
+      }
+
+      if (
+        !updateBusy &&
+        config.updateEnabled !== false &&
+        config.updateAutoApply !== false &&
+        !queueBusy &&
+        active.size === 0 &&
+        pending.size === 0 &&
+        now - lastUpdateCheckAt >= updateInterval
+      ) {
+        lastUpdateCheckAt = now;
+        updateBusy = true;
+        void maybeAutoUpdate({ config, logger, writeStatus })
+          .then((applied) => {
+            if (applied) {
+              logger.warn("Обновление установлено, перезапускаю бота...");
+              stopping = true;
+            }
+          })
+          .catch((error) => {
+            logger.warn(`Автообновление: ${error.message}`);
+          })
+          .finally(() => {
+            updateBusy = false;
+          });
       }
     } catch (error) {
       logger.fail(`Наблюдение: ${error.message}`);
@@ -1751,6 +1860,18 @@ async function runCheck({ config, logger }) {
 
   logger.info(`WARP AutoContinue v${VERSION}`);
   logger.info(`Node ${process.version}, каталог ${BOT_DIR}`);
+  logger.info(`OpenCode DB: ${config.opencodeDb}`);
+  logger.info(`OpenCode CLI: ${config.opencodeExe}`);
+  logger.info(`WARP generator: ${config.warpScript}`);
+  logger.info(`WG Tunnel DB: ${config.wgDb}`);
+  logger.info(`WG Tunnel app: ${config.wgAppExe}`);
+  logger.info(
+    `Обновления: ${
+      config.updateEnabled === false
+        ? "отключены"
+        : `${config.updateRepo} (${config.updateAutoApply === false ? "только проверка" : "автоустановка"})`
+    }`,
+  );
 
   const curl = await runProcess("curl.exe", ["--version"], { timeoutMs: 10_000 });
   mark(
@@ -1953,13 +2074,47 @@ async function main() {
     return;
   }
 
+  if (opts.detectJson) {
+    console.log(JSON.stringify(detectEnvironment(), null, 2));
+    return;
+  }
+
   const config = loadConfig();
   const logger = new Logger({
     file: config.logFile,
     level: opts.verbose ? "debug" : config.logLevel,
-    console: opts.console || opts.check || opts.status || opts.stop || opts.stopVpn || opts.prune || config.logToConsole,
+    console:
+      opts.console ||
+      opts.check ||
+      opts.status ||
+      opts.stop ||
+      opts.stopVpn ||
+      opts.prune ||
+      opts.updateCheck ||
+      opts.update ||
+      config.logToConsole,
   });
 
+  if (opts.updateCheck) {
+    process.exitCode = await updateCheckCommand(
+      config,
+      opts.json ? silentLogger : logger,
+      { json: opts.json },
+    );
+    return;
+  }
+  if (opts.update) {
+    process.exitCode = await updateCommand(
+      config,
+      opts.json ? silentLogger : logger,
+      {
+        json: opts.json,
+        waitPid: opts.waitPid,
+        restartApp: opts.restartApp,
+      },
+    );
+    return;
+  }
   if (opts.check) {
     process.exitCode = await runCheck({ config, logger });
     return;
@@ -2025,7 +2180,12 @@ async function main() {
   activeLearning = learning;
 
   logger.info(`WARP AutoContinue v${VERSION} запущен (PID ${process.pid})`);
-  writeStatus(config, { state: "starting", pid: process.pid, at: Date.now() });
+  writeStatus(config, {
+    state: "starting",
+    version: VERSION,
+    pid: process.pid,
+    at: Date.now(),
+  });
 
   const memory = learning.summary();
   const known = memory.profiles.filter((profile) => profile.attempts > 0);

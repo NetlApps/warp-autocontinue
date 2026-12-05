@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using Microsoft.Win32;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -45,6 +46,7 @@ namespace WarpBotToggle
         private readonly string logFile;
         private readonly string learningFile;
         private readonly string nodeExe;
+        private readonly string version;
 
         private Label statusDot;
         private Label statusText;
@@ -66,9 +68,10 @@ namespace WarpBotToggle
             stopFlag = Path.Combine(botDir, "stop.flag");
             logFile = Path.Combine(botDir, "bot.log");
             learningFile = Path.Combine(botDir, "learning.json");
-            nodeExe = FindNode();
+            nodeExe = FindNode(botDir);
+            version = ReadVersion(botDir);
 
-            Text = "WARP AutoContinue";
+            Text = "WARP AutoContinue v" + version;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -92,6 +95,14 @@ namespace WarpBotToggle
             title.AutoSize = true;
             title.Location = new Point(20, 16);
             Controls.Add(title);
+
+            var versionLabel = new Label();
+            versionLabel.Text = "v" + version;
+            versionLabel.Font = new Font("Segoe UI", 9F);
+            versionLabel.ForeColor = Color.FromArgb(161, 161, 170);
+            versionLabel.AutoSize = true;
+            versionLabel.Location = new Point(305, 24);
+            Controls.Add(versionLabel);
 
             statusDot = new Label();
             statusDot.Text = "●";
@@ -211,6 +222,15 @@ namespace WarpBotToggle
             };
             Controls.Add(logLink);
 
+            var updateLink = new LinkLabel();
+            updateLink.Text = "Проверить обновления";
+            updateLink.LinkColor = Color.FromArgb(96, 165, 250);
+            updateLink.ActiveLinkColor = Color.White;
+            updateLink.AutoSize = true;
+            updateLink.Location = new Point(20, 550);
+            updateLink.LinkClicked += CheckUpdates;
+            Controls.Add(updateLink);
+
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 1000;
             timer.Tick += delegate { RefreshState(); };
@@ -221,33 +241,162 @@ namespace WarpBotToggle
 
         private static string FindBotDir()
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string[] candidates = new string[]
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            string parentDir = Path.GetDirectoryName(baseDir);
+            string localAppData = Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData);
+            string userProfile = Environment.GetFolderPath(
+                Environment.SpecialFolder.UserProfile);
+            var candidates = new List<string>();
+
+            // install.json and the registry are written by install.ps1 and are
+            // the reliable way to find the bot when the EXE is launched from a
+            // desktop shortcut or from a different drive.
+            string manifestDir = ReadManifestDir(Path.Combine(baseDir, "install.json"));
+            if (!string.IsNullOrEmpty(manifestDir))
             {
-                Path.Combine(baseDir, "bot.mjs"),
-                @"C:\Users\NeTLA\warp-bot\bot.mjs",
-                Path.Combine(userProfile, "warp-bot", "bot.mjs")
-            };
+                candidates.Add(Path.Combine(manifestDir, "bot.mjs"));
+            }
+            string registryDir = ReadRegistryString(
+                @"HKCU\Software\WARPAutoContinue", "InstallDir");
+            if (!string.IsNullOrEmpty(registryDir))
+            {
+                candidates.Add(Path.Combine(registryDir, "bot.mjs"));
+            }
+
+            candidates.Add(Path.Combine(baseDir, "bot.mjs"));
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                candidates.Add(Path.Combine(parentDir, "bot.mjs"));
+            }
+            candidates.Add(Path.Combine(localAppData, "WARP AutoContinue", "bot.mjs"));
+            candidates.Add(Path.Combine(
+                localAppData, "Programs", "WARP AutoContinue", "bot.mjs"));
+            candidates.Add(Path.Combine(userProfile, "warp-bot", "bot.mjs"));
 
             foreach (string candidate in candidates)
             {
                 if (File.Exists(candidate)) return Path.GetDirectoryName(candidate);
             }
-            return @"C:\Users\NeTLA\warp-bot";
+            return Path.Combine(localAppData, "WARP AutoContinue");
         }
 
-        private static string FindNode()
+        private static string ReadManifestDir(string manifestFile)
         {
-            string[] candidates = new string[]
+            try
             {
-                @"C:\Program Files\nodejs\node.exe",
-                @"C:\Program Files (x86)\nodejs\node.exe"
-            };
+                if (!File.Exists(manifestFile)) return null;
+                var serializer = new JavaScriptSerializer();
+                var data = serializer.Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(manifestFile));
+                object value;
+                if (data != null && data.TryGetValue("installDir", out value) && value != null)
+                {
+                    return Convert.ToString(value, CultureInfo.InvariantCulture);
+                }
+            }
+            catch
+            {
+                // ignore a broken manifest
+            }
+            return null;
+        }
+
+        private static string ReadRegistryString(string key, string name)
+        {
+            try
+            {
+                using (RegistryKey registryKey = Registry.CurrentUser.OpenSubKey(
+                    key.Replace(@"HKCU\", string.Empty), false))
+                {
+                    if (registryKey != null)
+                    {
+                        object value = registryKey.GetValue(name);
+                        if (value != null) return Convert.ToString(value, CultureInfo.InvariantCulture);
+                    }
+                }
+            }
+            catch
+            {
+                // ignore missing registry key
+            }
+            return null;
+        }
+
+        private static string ReadVersion(string botDir)
+        {
+            try
+            {
+                string file = Path.Combine(botDir, "version.json");
+                if (!File.Exists(file)) return "1.1.0";
+                var serializer = new JavaScriptSerializer();
+                var data = serializer.Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(file));
+                object value;
+                if (data != null && data.TryGetValue("version", out value) && value != null)
+                {
+                    return Convert.ToString(value, CultureInfo.InvariantCulture);
+                }
+            }
+            catch
+            {
+                // ignore broken version.json
+            }
+            return "1.1.0";
+        }
+
+        private static string FindNode(string botDir)
+        {
+            var candidates = new List<string>();
+            candidates.Add(Path.Combine(botDir, "runtime", "node", "node.exe"));
+            try
+            {
+                string pathFile = Path.Combine(botDir, "node-path.txt");
+                if (File.Exists(pathFile))
+                {
+                    string value = File.ReadAllText(pathFile).Trim();
+                    if (value.Length > 0) candidates.Add(value);
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+            string registryNode = ReadRegistryString(
+                @"HKCU\Software\WARPAutoContinue", "NodePath");
+            if (!string.IsNullOrEmpty(registryNode)) candidates.Add(registryNode);
+            candidates.Add(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "nodejs", "node.exe"));
+            candidates.Add(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                "nodejs", "node.exe"));
 
             foreach (string candidate in candidates)
             {
                 if (File.Exists(candidate)) return candidate;
+            }
+
+            try
+            {
+                var psi = new ProcessStartInfo("where.exe", "node.exe");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                using (Process process = Process.Start(psi))
+                {
+                    string output = process.StandardOutput.ReadToEnd();
+                    process.WaitForExit(3000);
+                    foreach (string line in output.Split(new char[] { '\r', '\n' }))
+                    {
+                        string candidate = line.Trim();
+                        if (candidate.Length > 0 && File.Exists(candidate)) return candidate;
+                    }
+                }
+            }
+            catch
+            {
+                // fall back to PATH resolution by CreateProcess
             }
             return "node.exe";
         }
@@ -563,6 +712,193 @@ namespace WarpBotToggle
             }
         }
 
+        private string RunNodeCapture(
+            string arguments,
+            int timeoutMs,
+            out string stderr,
+            out int exitCode)
+        {
+            stderr = "";
+            exitCode = -1;
+            ProcessStartInfo psi = new ProcessStartInfo(nodeExe, arguments);
+            psi.WorkingDirectory = botDir;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+
+            Process process = Process.Start(psi);
+            Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
+            Task<string> errorTask = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(timeoutMs))
+            {
+                try
+                {
+                    process.Kill();
+                }
+                catch
+                {
+                    // ignore
+                }
+                throw new Exception("таймаут проверки обновлений");
+            }
+
+            string stdout = outputTask.Result;
+            stderr = errorTask.Result;
+            exitCode = process.ExitCode;
+            return stdout;
+        }
+
+        private void CheckUpdates(object sender, LinkLabelLinkClickedEventArgs e)
+        {
+            if (busy) return;
+
+            busy = true;
+            statusText.Text = "Проверяю обновления...";
+            detailText.Text = "Соединяюсь с GitHub...";
+
+            Task.Run(delegate
+            {
+                string error = null;
+                string current = version;
+                string latest = version;
+                bool available = false;
+
+                try
+                {
+                    string stderr;
+                    int exitCode;
+                    string stdout = RunNodeCapture(
+                        "--update-check --json",
+                        90000,
+                        out stderr,
+                        out exitCode);
+                    var serializer = new JavaScriptSerializer();
+                    var data = serializer.Deserialize<Dictionary<string, object>>(stdout);
+                    if (data == null) throw new Exception("пустой ответ бота");
+
+                    object okValue;
+                    bool ok = !data.TryGetValue("ok", out okValue) ||
+                        okValue == null ||
+                        Convert.ToBoolean(okValue, CultureInfo.InvariantCulture);
+                    if (!ok)
+                    {
+                        object errorValue;
+                        data.TryGetValue("error", out errorValue);
+                        throw new Exception(Convert.ToString(errorValue, CultureInfo.InvariantCulture));
+                    }
+
+                    object value;
+                    if (data.TryGetValue("current", out value) && value != null)
+                    {
+                        current = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    }
+                    if (data.TryGetValue("latest", out value) && value != null)
+                    {
+                        latest = Convert.ToString(value, CultureInfo.InvariantCulture);
+                    }
+                    if (data.TryGetValue("available", out value) && value != null)
+                    {
+                        available = Convert.ToBoolean(value, CultureInfo.InvariantCulture);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    string detail = ex.Message;
+                    if (detail.Length > 800) detail = detail.Substring(0, 800);
+                    error = detail;
+                }
+
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        busy = false;
+                        if (error != null)
+                        {
+                            MessageBox.Show(
+                                this,
+                                "Не удалось проверить обновления:\n" + error,
+                                "WARP AutoContinue",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Warning);
+                            RefreshState();
+                            return;
+                        }
+
+                        if (!available)
+                        {
+                            MessageBox.Show(
+                                this,
+                                "У вас последняя версия: " + current + ".",
+                                "WARP AutoContinue",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Information);
+                            RefreshState();
+                            return;
+                        }
+
+                        DialogResult answer = MessageBox.Show(
+                            this,
+                            "Доступна версия " + latest + " (у вас " + current + ").\n\n" +
+                            "Установить сейчас? Бот будет перезапущен.",
+                            "WARP AutoContinue",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Question);
+                        if (answer != DialogResult.Yes)
+                        {
+                            RefreshState();
+                            return;
+                        }
+
+                        StartUpdater();
+                    }));
+                }
+                catch
+                {
+                    // form is closing
+                }
+            });
+        }
+
+        private void StartUpdater()
+        {
+            try
+            {
+                if (File.Exists(stopFlag)) File.Delete(stopFlag);
+
+                string arguments =
+                    "\"" + Path.Combine(botDir, "bot.mjs") + "\" " +
+                    "--update --wait-pid " + Process.GetCurrentProcess().Id +
+                    " --restart-app --json";
+                ProcessStartInfo psi = new ProcessStartInfo(nodeExe, arguments);
+                psi.WorkingDirectory = botDir;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+                Process.Start(psi);
+                MessageBox.Show(
+                    this,
+                    "Обновление запущено. Приложение закроется и откроется снова.",
+                    "WARP AutoContinue",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                Application.Exit();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    this,
+                    "Не удалось запустить обновление:\n" + ex.Message,
+                    "WARP AutoContinue",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                RefreshState();
+            }
+        }
+
         private void RefreshState()
         {
             if (busy) return;
@@ -643,6 +979,10 @@ namespace WarpBotToggle
                 case "watch-error":
                     label = "Ошибка наблюдения";
                     color = Color.FromArgb(249, 115, 22);
+                    break;
+                case "updating":
+                    label = "Устанавливает обновление...";
+                    color = Color.FromArgb(250, 204, 21);
                     break;
                 case "starting":
                     label = "Запускается...";

@@ -9,15 +9,44 @@
 ## Что нужно
 
 - Windows 10/11.
-- Node.js 22+ (проверено на 26.x, нужен встроенный `node:sqlite`).
-- Установленный и запущенный **WG Tunnel** (служба `wgtunnel-daemon`).
-- Рабочий `C:\Users\NeTLA\warp-tunnel\warp-tunnel.mjs` (генератор WARP-конфигов).
-- OpenCode CLI: `%APPDATA%\npm\node_modules\@opencode\cli\bin\opencode.exe`.
+- Node.js 22+ с встроенным `node:sqlite` (проверено на 26.x). Установщик сам скачает переносимый Node.js, если его нет.
+- Установленный и запущенный **WG Tunnel** 2.6+ (служба `wgtunnel-daemon`).
+- Генератор WARP-конфигов `warp-tunnel.mjs` — идёт в комплекте с ботом.
+- OpenCode CLI. Установщик попробует поставить `@opencode/cli` через npm, если CLI не найден.
 - `curl.exe` из Windows 10/11 с поддержкой Unix-сокетов.
+
+## Установка на другой ПК
+
+Скачай ZIP последнего релиза со страницы
+`https://github.com/NetlApps/warp-autocontinue/releases/latest`, распакуй и запусти:
+
+```bat
+setup.cmd
+```
+
+Или одной командой из PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -FromGitHub
+```
+
+Что делает установщик:
+
+- ставит приложение в `%LOCALAPPDATA%\WARP AutoContinue` (права администратора не нужны);
+- сам находит установленный WG Tunnel: базу `%APPDATA%\WGTunnel\wg_tunnel.db`, сокет `%ProgramData%\wgtunnel\daemon.sock`, ключ `%APPDATA%\WGTunnel\ipc.key` и `wgtunnel.exe`;
+- сам находит OpenCode: базу `%USERPROFILE%\.local\share\opencode\opencode.db` и CLI;
+- если Node.js 22+ нет — скачивает переносимый Node.js в `runtime\node`;
+- создаёт `config.json` с путями именно этой машины, `install.json`, ярлыки на рабочем столе и в «Пуске», автозапуск при входе;
+- прописывает удаление в «Программы и компоненты»;
+- запускает `bot.mjs --check` и показывает проблемы.
+
+Переносить старую папку с другого ПК не нужно: скопируй только `learning.json`, если хочешь сохранить накопленную статистику WARP. Туннели WG Tunnel и его база не трогаются.
+
+Если WG Tunnel ещё не установлен, поставь его, запусти один раз (чтобы создались база и сокет) и повтори установку. OpenCode должен быть запущен хотя бы один раз — иначе не появится его база.
 
 ## Запуск
 
-На рабочем столе — один файл **`WARP AutoContinue.exe`**:
+На рабочем столе — ярлык **`WARP AutoContinue`** (или сам `WARP AutoContinue.exe` в папке установки):
 
 - открывает маленькое окно со статусом;
 - одна кнопка **«Включить» / «Выключить»**;
@@ -32,25 +61,25 @@
 Или вручную:
 
 ```bat
-C:\Users\NeTLA\warp-bot\start-hidden.vbs
+"%LOCALAPPDATA%\WARP AutoContinue\start-hidden.vbs"
 ```
 
 С видимой консолью (для отладки):
 
 ```bat
-C:\Users\NeTLA\warp-bot\start-bot.cmd
+"%LOCALAPPDATA%\WARP AutoContinue\start-bot.cmd"
 ```
 
 Проверка окружения (с паузой в конце):
 
 ```bat
-C:\Users\NeTLA\warp-bot\check.cmd
+"%LOCALAPPDATA%\WARP AutoContinue\check.cmd"
 ```
 
 Или:
 
 ```bat
-cd C:\Users\NeTLA\warp-bot
+cd /d "%LOCALAPPDATA%\WARP AutoContinue"
 node bot.mjs --check
 ```
 
@@ -92,9 +121,34 @@ node bot.mjs --prune
 - **Открыть лог**
 - **Статистика профилей** (открывает `learning.json`)
 - **Открыть папку**
+- **Проверить обновления**
 - **Остановить бота**
 
 Двойной клик по значку открывает лог. Если значок не нужен, поставь `"showTray": false` в `config.json`.
+
+## Обновления
+
+Бот обновляется через **GitHub Releases** репозитория `NetlApps/warp-autocontinue`.
+
+- При старте через 90 секунд и далее раз в 6 часов бот проверяет последний релиз.
+- Автообновление запускается только когда очередь лимитов пуста и бот ничего не меняет.
+- Скачивается ZIP, проверяется SHA256, файлы распаковываются во временную папку, затем бот останавливается, заменяет код и запускается снова.
+- `config.json`, `state.json`, `learning.json`, логи, `updates` и настройки/конфиги WG Tunnel сохраняются.
+- Вместе с ботом обновляется и генератор `warp-tunnel.mjs` в той папке, куда указывает `warpScript`.
+- Старая версия EXE переименовывается в `.old` и удаляется после успешной замены. Если EXE был открыт, он заменится при следующем обновлении или запуске.
+
+Проверить вручную:
+
+- кнопка **«Проверить обновления»** в окне `WARP AutoContinue`;
+- пункт **«Проверить обновления»** в меню трея;
+- команды:
+
+```bat
+node bot.mjs --update-check
+node bot.mjs --update
+```
+
+При ошибке сети или GitHub бот продолжает работать на текущей версии и повторяет проверку позже.
 
 ## Как это работает
 
@@ -154,16 +208,27 @@ node bot.mjs --prune
 | `nudgeIntervalMs` | `30000` | Как часто проверять такие сессии. |
 | `nudgeCooldownMs` | `300000` | Не дёргать одну и ту же сессию чаще, чем раз в 5 минут. |
 | `nudgeLimit` | `3` | Сколько сессий подталкивать за одну проверку. |
+| `updateEnabled` | `true` | Проверять обновления на GitHub. |
+| `updateRepo` | `NetlApps/warp-autocontinue` | Репозиторий с релизами. |
+| `updateAutoApply` | `true` | Устанавливать обновления автоматически; `false` — только показывать в статусе и по кнопке. |
+| `updateCheckIntervalMs` | `21600000` | Как часто проверять обновления (6 часов). |
+| `updateAutoCheckDelayMs` | `90000` | Задержка первой проверки после запуска. |
 | `logLevel` | `info` | `debug` для подробностей. |
 
-Пути к OpenCode, WG Tunnel, WARP-скрипту и файлам состояния тоже задаются в `config.json`.
+Пути к OpenCode, WG Tunnel, WARP-скрипту и файлам состояния тоже задаются в `config.json`. На новой машине их создаёт `install.ps1`; если `config.json` отсутствует, `lib/config.mjs` сам находит WG Tunnel, OpenCode и генератор.
 
 ## Файлы
 
 - `bot.mjs` — основной цикл и CLI.
-- `WARP AutoContinue.exe` — маленькое приложение «включить/выключить» (копия на рабочем столе).
+- `WARP AutoContinue.exe` — маленькое приложение «включить/выключить» (ярлык на рабочем столе).
+- `install.ps1`, `setup.cmd` — установщик для нового ПК (в том числе `-FromGitHub`).
+- `uninstall.ps1` — удаление приложения, ярлыков, автозапуска и записей реестра.
+- `apply-update.ps1` — остановка бота, замена файлов и перезапуск при OTA-обновлении.
+- `build-release.ps1` — сборка ZIP, SHA256 и публикация релиза в GitHub.
+- `version.json` — текущая версия. `install.json` — пути конкретной установки (создаёт установщик).
+- `lib/update.mjs` — проверка GitHub Releases, скачивание, SHA256 и запуск установки.
 - `app/WarpBotToggle.cs` — исходник приложения «включить/выключить» со статистикой путей.
-- `app/build-toggle.ps1` — пересобрать `WARP AutoContinue.exe` и обновить копию на рабочем столе.
+- `app/build-toggle.ps1` — пересобрать `WARP AutoContinue.exe`.
 - `check.cmd`, `start-bot.cmd`, `status.cmd`, `start-hidden.vbs`, `stop-hidden.vbs` — запуск и проверка.
 - `lib/opencode.mjs` — чтение базы OpenCode, API, ожидание результата.
 - `lib/wg.mjs` — клиент демона WG Tunnel (HMAC + `curl --unix-socket`), остановка VPN и туннелей.
@@ -179,6 +244,16 @@ node bot.mjs --prune
 - `bot.lock` — защита от второго экземпляра.
 - `last-warp.json` — результат последней генерации WARP.
 
+## Удаление
+
+Через **«Программы и компоненты»** → `WARP AutoContinue` или вручную:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\WARP AutoContinue\uninstall.ps1"
+```
+
+Удаляются приложение, ярлыки, автозапуск и записи реестра. База WG Tunnel, туннели и `.conf` не удаляются.
+
 ## Если что-то не работает
 
 **`--check` пишет, что демон WG Tunnel недоступен.**
@@ -188,7 +263,13 @@ node bot.mjs --prune
 Не совпал IPC-ключ `%APPDATA%\WGTunnel\ipc.key`. Он должен существовать и быть актуальным.
 
 **Бот не видит лимит.**
-Убедись, что OpenCode пишет базу в `C:\Users\NeTLA\.local\share\opencode\opencode.db`, а бот запущен. Первый запуск запоминает текущую позицию и не трогает старые лимиты; для последнего лимита есть `node bot.mjs --recover-now`.
+Убедись, что OpenCode пишет базу в `%USERPROFILE%\.local\share\opencode\opencode.db`, а бот запущен. Первый запуск запоминает текущую позицию и не трогает старые лимиты; для последнего лимита есть `node bot.mjs --recover-now`.
+
+**Установщик не находит WG Tunnel.**
+Установи WG Tunnel 2.6+, запусти его один раз и проверь, что существуют `%APPDATA%\WGTunnel\wg_tunnel.db` и `C:\ProgramData\wgtunnel\daemon.sock`. Затем повтори `install.ps1`.
+
+**Обновление не установилось.**
+Посмотри `%LOCALAPPDATA%\WARP AutoContinue\update.log` и `updates\last-check.json`. Проверь доступ к `https://api.github.com` и `https://github.com`. Можно скачать ZIP релиза вручную и запустить `install.ps1` из него — `config.json` и статистика сохранятся.
 
 **Подключён Cloudflare WARP.**
 Если активен официальный клиент Cloudflare WARP, WG Tunnel не может создать свой tun-интерфейс. Бот сам определяет это и сначала меняет ключи Cloudflare WARP; если лимит остался — отключает клиент и переходит на WG Tunnel. Окна приложений закрывать не нужно.

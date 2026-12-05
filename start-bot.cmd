@@ -2,5 +2,5 @@
 chcp 65001 >nul
 title WARP AutoContinue
 cd /d "%~dp0"
-node bot.mjs --console %*
+call "%~dp0node.cmd" bot.mjs --console %*
 if errorlevel 1 pause

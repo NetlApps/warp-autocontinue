@@ -10,7 +10,7 @@ lockFile = dir & "\bot.lock"
 stopFile = dir & "\stop.flag"
 
 If Not fso.FileExists(lockFile) Then
-  MsgBox "WARP AutoContinue не запущен.", 64, "WARP AutoContinue"
+  MsgBox "WARP AutoContinue is not running.", 64, "WARP AutoContinue"
   WScript.Quit 0
 End If
 
@@ -21,7 +21,7 @@ f.Close
 For i = 1 To 40
   WScript.Sleep 500
   If Not fso.FileExists(lockFile) Then
-    MsgBox "WARP AutoContinue остановлен.", 64, "WARP AutoContinue"
+    MsgBox "WARP AutoContinue stopped.", 64, "WARP AutoContinue"
     WScript.Quit 0
   End If
 Next
@@ -35,4 +35,4 @@ fso.DeleteFile lockFile, True
 fso.DeleteFile stopFile, True
 On Error GoTo 0
 
-MsgBox "WARP AutoContinue остановлен принудительно (PID " & pid & ").", 48, "WARP AutoContinue"
+MsgBox "WARP AutoContinue was force-stopped (PID " & pid & ").", 48, "WARP AutoContinue"

@@ -1,10 +1,16 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param(
+  [switch]$CopyToDesktop,
+  [string]$OutputDir = ""
+)
+
+$ErrorActionPreference = "Stop"
 
 $appDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $botDir = Split-Path -Parent $appDir
 $source = Join-Path $appDir "WarpBotToggle.cs"
 $icon = Join-Path $appDir "warp-bot.ico"
-$out = Join-Path $botDir "WARP AutoContinue.exe"
+$outDir = if ($OutputDir) { $OutputDir } else { $botDir }
+$out = Join-Path $outDir "WARP AutoContinue.exe"
 
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) {
@@ -24,13 +30,11 @@ if ($LASTEXITCODE -ne 0) {
   throw "Ошибка компиляции: $LASTEXITCODE"
 }
 
-$desktop = [Environment]::GetFolderPath("Desktop")
-if (Test-Path $desktop) {
-  Copy-Item $out (Join-Path $desktop "WARP AutoContinue.exe") -Force
-}
-
 Write-Host "Готово: $out"
-if (Test-Path $desktop) {
-  Write-Host "Скопировано на рабочий стол: $desktop"
+if ($CopyToDesktop) {
+  $desktop = [Environment]::GetFolderPath("Desktop")
+  if (Test-Path $desktop) {
+    Copy-Item $out (Join-Path $desktop "WARP AutoContinue.exe") -Force
+    Write-Host "Скопировано на рабочий стол: $desktop"
+  }
 }
-
