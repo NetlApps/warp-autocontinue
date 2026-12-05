@@ -401,10 +401,22 @@ async function refillPool({ config, logger, wg, warp, learning, state }) {
   let entries = readPool(config);
   entries = entries.filter((entry) => {
     try {
-      return Boolean(wg.getTunnelRow(entry.name));
+      if (!wg.getTunnelRow(entry.name)) return false;
     } catch {
       return false;
     }
+    if (learning) {
+      if (
+        entry.endpointPrefix &&
+        learning.isQuarantined("endpoints", entry.endpointPrefix)
+      ) {
+        return false;
+      }
+      if (entry.dns && learning.isQuarantined("profiles", entry.dns)) {
+        return false;
+      }
+    }
+    return true;
   });
   writePool(config, entries);
   if (entries.length >= size) return;
@@ -1802,6 +1814,7 @@ async function watch({ config, logger, oc, ocDb, wg, warp, warpClient, learning 
   let lastStatusAt = 0;
   let lastStateWrite = 0;
   let updateBusy = false;
+  let lastPoolRefillAt = 0;
   const updateInterval = Math.max(60_000, Number(config.updateCheckIntervalMs) || 0);
   const updateDelay = Math.max(10_000, Number(config.updateAutoCheckDelayMs) || 90_000);
   let lastUpdateCheckAt = Date.now() - updateInterval + Math.min(updateDelay, updateInterval);
@@ -2142,6 +2155,26 @@ async function watch({ config, logger, oc, ocDb, wg, warp, warpClient, learning 
       ) {
         lastStatusAt = now;
         writeWatching();
+      }
+
+      // Fill the pool while the bot is idle: after a restart, after a pooled
+      // config was consumed, or after quarantined entries were dropped. Never
+      // compete with a limit that is already being handled.
+      const poolSize = Math.min(3, Math.max(0, Number(config.poolSize) || 0));
+      if (
+        config.preGeneratePool !== false &&
+        poolSize > 0 &&
+        !poolRefillPromise &&
+        !queueBusy &&
+        !updateBusy &&
+        active.size === 0 &&
+        pending.size === 0 &&
+        readPool(config).length < poolSize &&
+        now - lastPoolRefillAt >=
+          Math.max(60_000, Number(config.poolRefillIntervalMs) || 0)
+      ) {
+        lastPoolRefillAt = now;
+        void schedulePoolRefill({ config, logger, wg, warp, learning, state });
       }
 
       if (
