@@ -226,12 +226,16 @@ function writeStatus(config, data) {
       previous = {};
     }
     const learning = activeLearning ? activeLearning.snapshot() : null;
-    writeJsonAtomic(config.statusFile, {
+    const next = {
       ...previous,
       ...data,
       learning,
       updatedAt: Date.now(),
-    });
+    };
+    // A status without an explicit error means the previous error is stale
+    // (for example, the rotation recovered). Do not keep showing it forever.
+    if (!Object.prototype.hasOwnProperty.call(data, "error")) next.error = null;
+    writeJsonAtomic(config.statusFile, next);
   } catch {
     // ignore
   }

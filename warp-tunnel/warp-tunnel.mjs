@@ -1207,7 +1207,30 @@ function backupDb() {
     const from = path.join(APP_DATA, file);
     if (fs.existsSync(from)) fs.copyFileSync(from, path.join(dir, file));
   }
+  pruneBackups();
   return dir;
+}
+
+function pruneBackups(keep = 20) {
+  const root = path.join(APP_DATA, 'backups');
+  let names;
+  try {
+    names = fs
+      .readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return;
+  }
+  const remove = names.slice(0, Math.max(0, names.length - keep));
+  for (const name of remove) {
+    try {
+      fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    } catch {
+      // ignore: an old backup that cannot be removed is not fatal
+    }
+  }
 }
 
 function restoreDb(backupDir) {
