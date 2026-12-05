@@ -328,10 +328,10 @@ namespace WarpBotToggle
             try
             {
                 string file = Path.Combine(botDir, "version.json");
-                if (!File.Exists(file)) return "1.1.0";
+                if (!File.Exists(file)) return "1.1.1";
                 var serializer = new JavaScriptSerializer();
                 var data = serializer.Deserialize<Dictionary<string, object>>(
-                    File.ReadAllText(file));
+                    File.ReadAllText(file).TrimStart('\uFEFF'));
                 object value;
                 if (data != null && data.TryGetValue("version", out value) && value != null)
                 {
@@ -342,7 +342,7 @@ namespace WarpBotToggle
             {
                 // ignore broken version.json
             }
-            return "1.1.0";
+            return "1.1.1";
         }
 
         private static string FindNode(string botDir)
@@ -871,7 +871,7 @@ namespace WarpBotToggle
                 string arguments =
                     "\"" + Path.Combine(botDir, "bot.mjs") + "\" " +
                     "--update --wait-pid " + Process.GetCurrentProcess().Id +
-                    " --restart-app --json";
+                    " --restart-app --wait-apply --json";
                 ProcessStartInfo psi = new ProcessStartInfo(nodeExe, arguments);
                 psi.WorkingDirectory = botDir;
                 psi.UseShellExecute = false;

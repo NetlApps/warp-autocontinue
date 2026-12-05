@@ -39,7 +39,72 @@ function Download-File([string]$Url, [string]$Destination) {
 function Get-LatestRelease {
     $headers = @{ "User-Agent" = "WARP-AutoContinue-Installer" }
     if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
-    return Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+    try {
+        return Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+    } catch {
+        Write-Warn "GitHub API недоступен ($($_.Exception.Message.Trim()))."
+        Write-Warn "Пробую прямые ссылки релиза..."
+        return Get-LatestReleaseViaWeb
+    }
+}
+
+function Test-RemoteFile([string]$Url) {
+    try {
+        $response = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -MaximumRedirection 5
+        return ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300)
+    } catch {
+        return $false
+    }
+}
+
+function Get-LatestReleaseViaWeb {
+    $request = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $request.AllowAutoRedirect = $false
+    $request.UserAgent = "WARP-AutoContinue-Installer"
+    $request.Timeout = 25000
+    $response = $null
+    try {
+        $response = $request.GetResponse()
+    } catch [System.Net.WebException] {
+        $response = $_.Exception.Response
+    }
+    if (-not $response) { throw "Не удалось открыть страницу релизов $Repo." }
+    $location = $response.Headers["Location"]
+    $response.Close()
+    if (-not $location -or $location -notmatch '/releases/tag/([^/?#]+)') {
+        throw "Не удалось определить последний тег релиза $Repo."
+    }
+    $tag = [Uri]::UnescapeDataString($Matches[1])
+    $version = $tag -replace '^v', ''
+    $base = "https://github.com/$Repo/releases/download/$tag"
+
+    $assets = @()
+    $zipName = "warp-autocontinue-$version.zip"
+    $zipUrl = "$base/$zipName"
+    if (-not (Test-RemoteFile $zipUrl)) {
+        $alternate = "warp-autocontinue-$tag.zip"
+        if (Test-RemoteFile "$base/$alternate") {
+            $zipName = $alternate
+            $zipUrl = "$base/$alternate"
+        }
+    }
+    $assets += [pscustomobject]@{ name = $zipName; browser_download_url = $zipUrl }
+
+    foreach ($checksumName in @("$zipName.sha256", "checksums.txt", "SHA256SUMS.txt")) {
+        $checksumUrl = "$base/$checksumName"
+        if (Test-RemoteFile $checksumUrl) {
+            $assets += [pscustomobject]@{ name = $checksumName; browser_download_url = $checksumUrl }
+            break
+        }
+    }
+
+    return [pscustomobject]@{
+        tag_name = $tag
+        name = "WARP AutoContinue $version"
+        body = ""
+        html_url = "https://github.com/$Repo/releases/tag/$tag"
+        assets = $assets
+    }
 }
 
 function Get-ChecksumFor([string]$ChecksumFile, [string]$FileName) {
@@ -367,7 +432,8 @@ function Write-Config {
                 $changed = $true
             }
             if ($changed) {
-                $current | ConvertTo-Json -Depth 20 | Set-Content $configFile -Encoding UTF8
+                $text = $current | ConvertTo-Json -Depth 20
+                [IO.File]::WriteAllText($configFile, $text, (New-Object Text.UTF8Encoding($false)))
             }
         } catch { }
         return
@@ -410,7 +476,8 @@ function Write-Config {
         updateRepo = $Repo
         updateAutoApply = $true
     }
-    $config | ConvertTo-Json -Depth 20 | Set-Content -Path $configFile -Encoding UTF8
+    $configText = $config | ConvertTo-Json -Depth 20
+    [IO.File]::WriteAllText($configFile, $configText, (New-Object Text.UTF8Encoding($false)))
     Write-Ok "config.json создан."
 }
 
@@ -424,7 +491,12 @@ function Write-Manifest {
         autostart = (-not $NoAutostart)
         installedAt = (Get-Date).ToString("o")
     }
-    $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path (Join-Path $installDir "install.json") -Encoding UTF8
+    $manifestText = $manifest | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText(
+        (Join-Path $installDir "install.json"),
+        $manifestText,
+        (New-Object Text.UTF8Encoding($false))
+    )
 }
 
 function Write-Registry {

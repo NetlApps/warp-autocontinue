@@ -89,6 +89,8 @@ function printHelp() {
   --json             машиночитаемый вывод для --update-check/--update
   --wait-pid <pid>   дождаться завершения процесса перед заменой файлов
   --restart-app      снова открыть окно WARP AutoContinue после обновления
+  --no-restart       не перезапускать бота после обновления (для проверки)
+  --wait-apply       дождаться окончания установки обновления
   -h, --help         эта справка
 `);
 }
@@ -113,6 +115,8 @@ function parseArgs(argv) {
     json: false,
     waitPid: 0,
     restartApp: false,
+    noRestart: false,
+    waitApply: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -176,6 +180,12 @@ function parseArgs(argv) {
         break;
       case "--restart-app":
         opts.restartApp = true;
+        break;
+      case "--no-restart":
+        opts.noRestart = true;
+        break;
+      case "--wait-apply":
+        opts.waitApply = true;
         break;
       case "--wait-pid": {
         const value = Number(argv[++i]);
@@ -2111,6 +2121,8 @@ async function main() {
         json: opts.json,
         waitPid: opts.waitPid,
         restartApp: opts.restartApp,
+        restartBot: !opts.noRestart,
+        waitApply: opts.waitApply,
       },
     );
     return;

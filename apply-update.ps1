@@ -123,7 +123,8 @@ function Update-Manifest {
         $json = Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
         $json | Add-Member -NotePropertyName version -NotePropertyValue $ToVersion -Force
         $json | Add-Member -NotePropertyName updatedAt -NotePropertyValue (Get-Date).ToString("o") -Force
-        $json | ConvertTo-Json -Depth 10 | Set-Content -Path $manifest -Encoding UTF8
+        $text = $json | ConvertTo-Json -Depth 10
+        [IO.File]::WriteAllText($manifest, $text, (New-Object Text.UTF8Encoding($false)))
     } catch {
         Write-Log "Could not update install.json: $($_.Exception.Message)"
     }
@@ -150,12 +151,17 @@ function Complete-Update {
     }
 
     New-Item -ItemType Directory -Path $updatesDir -Force | Out-Null
-    @{
+    $lastUpdate = @{
         from = $FromVersion
         to = $ToVersion
         at = (Get-Date).ToString("o")
         ok = $true
-    } | ConvertTo-Json | Set-Content -Path (Join-Path $updatesDir "last-update.json") -Encoding UTF8
+    } | ConvertTo-Json
+    [IO.File]::WriteAllText(
+        (Join-Path $updatesDir "last-update.json"),
+        $lastUpdate,
+        (New-Object Text.UTF8Encoding($false))
+    )
 
     Remove-Item (Join-Path $installDir "stop.flag") -Force -ErrorAction SilentlyContinue
 

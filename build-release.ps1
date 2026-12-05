@@ -30,6 +30,9 @@ $checksumsPath = Join-Path $distRoot "checksums.txt"
 if ($Clean -and (Test-Path $distRoot)) {
     Remove-Item $distRoot -Recurse -Force
 }
+if (Test-Path $packageDir) {
+    Remove-Item $packageDir -Recurse -Force
+}
 New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
 
 if (-not $NoBuildExe) {
@@ -155,13 +158,18 @@ if (-not $NoUpload) {
         $notes = Get-Content $changelog -Raw -Encoding UTF8
     }
 
-    & gh release view $tag --repo $Repo 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) {
-        & gh release edit $tag --repo $Repo --title "WARP AutoContinue $version" --notes $notes
-        & gh release upload $tag $zipPath $shaPath $checksumsPath --repo $Repo --clobber
+    $savedErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & gh release view $tag --repo $Repo 2>&1 | Out-Null
+    $releaseExists = ($LASTEXITCODE -eq 0)
+    if ($releaseExists) {
+        & gh release edit $tag --repo $Repo --title "WARP AutoContinue $version" --notes $notes 2>&1 | Out-Null
+        & gh release upload $tag $zipPath $shaPath $checksumsPath --repo $Repo --clobber 2>&1 | Out-Null
     } else {
-        & gh release create $tag $zipPath $shaPath $checksumsPath --repo $Repo --title "WARP AutoContinue $version" --notes $notes
+        & gh release create $tag $zipPath $shaPath $checksumsPath --repo $Repo --title "WARP AutoContinue $version" --notes $notes 2>&1 | Out-Null
     }
-    if ($LASTEXITCODE -ne 0) { throw "Не удалось опубликовать релиз" }
+    $releaseCode = $LASTEXITCODE
+    $ErrorActionPreference = $savedErrorAction
+    if ($releaseCode -ne 0) { throw "Не удалось опубликовать релиз" }
     Write-Host "Релиз опубликован: https://github.com/$Repo/releases/tag/$tag" -ForegroundColor Green
 }
